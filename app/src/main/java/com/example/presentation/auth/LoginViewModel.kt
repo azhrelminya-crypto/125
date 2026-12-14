@@ -3,6 +3,7 @@ package com.example.presentation.auth
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.domain.model.AuthOutcome
+import com.example.domain.model.SignOutResult
 import com.example.domain.model.User
 import com.example.domain.repository.AuthRepository
 import com.example.domain.usecase.LoginUseCase
@@ -31,8 +32,11 @@ class LoginViewModel(
     private val loginUseCase: LoginUseCase,
     private val verifySessionUseCase: VerifySessionUseCase,
     private val signOutUseCase: SignOutUseCase,
-    authRepository: AuthRepository
+    private val authRepository: AuthRepository
 ) : ViewModel() {
+
+    internal val authRepositoryRef: AuthRepository
+        get() = authRepository
 
     private val _uiState = MutableStateFlow(
         LoginUiState(
@@ -145,15 +149,24 @@ class LoginViewModel(
 
     fun logout() {
         viewModelScope.launch {
-            signOutUseCase()
+            val result = signOutUseCase()
             _uiState.update {
-                it.copy(
-                    passwordInput = "",
-                    keepSignedIn = false,
-                    authenticatedUser = null,
-                    isOfflineUnverifiedSession = false,
-                    errorMessage = null
-                )
+                when (result) {
+                    SignOutResult.Completed -> it.copy(
+                        passwordInput = "",
+                        keepSignedIn = false,
+                        authenticatedUser = null,
+                        isOfflineUnverifiedSession = false,
+                        errorMessage = null
+                    )
+                    is SignOutResult.OperationInProgress -> it.copy(
+                        passwordInput = "",
+                        keepSignedIn = false,
+                        authenticatedUser = null,
+                        isOfflineUnverifiedSession = false,
+                        errorMessage = result.message
+                    )
+                }
             }
         }
     }

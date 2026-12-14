@@ -28,6 +28,11 @@ object EmployeeIdAuthMapper {
         return match?.groupValues?.getOrNull(1)
     }
 
+    fun normalizeEmailOrNull(email: String?): String? {
+        if (email.isNullOrBlank()) return null
+        return email.trim().lowercase(Locale.ROOT)
+    }
+
     fun isValidAdministrationBinding(role: UserRole, administrationId: String): Boolean {
         if (administrationId.isBlank()) return false
         return when (role) {

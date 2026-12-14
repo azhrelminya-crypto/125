@@ -3,6 +3,7 @@ package com.example
 import com.example.domain.model.AuthFailureReason
 import com.example.domain.model.AuthOutcome
 import com.example.domain.model.AuthVerificationState
+import com.example.domain.model.SignOutResult
 import com.example.domain.model.User
 import com.example.domain.model.UserRole
 import com.example.domain.repository.AuthRepository
@@ -883,12 +884,20 @@ class AuthSecurityValidationTest {
         viewModel.login()
         advanceUntilIdle()
         assertEquals(userB, viewModel.uiState.value.authenticatedUser)
+        // Switch back and verify SignOutResult.OperationInProgress clears user while displaying non-empty status message
+        fakeRepo.nextSignOutResult = SignOutResult.OperationInProgress()
+        viewModel.logout()
+        advanceUntilIdle()
+        assertNull(viewModel.uiState.value.authenticatedUser)
         assertFalse(viewModel.uiState.value.isOfflineUnverifiedSession)
+        assertFalse(viewModel.uiState.value.keepSignedIn)
+        assertTrue(!viewModel.uiState.value.errorMessage.isNullOrBlank())
     }
 
     private class FakeAuthRepository : AuthRepository {
         var nextOutcome: AuthOutcome = AuthOutcome.Failure(AuthFailureReason.INVALID_CREDENTIALS, "خطأ")
         var sessionOutcome: AuthOutcome? = null
+        var nextSignOutResult: SignOutResult = SignOutResult.Completed
 
         override suspend fun login(
             employeeId: String,
@@ -899,7 +908,7 @@ class AuthSecurityValidationTest {
 
         override suspend fun restorePersistentSession(): AuthOutcome? = sessionOutcome
         override suspend fun verifyActiveSession(): AuthOutcome? = sessionOutcome
-        override suspend fun signOut() {}
+        override suspend fun signOut(): SignOutResult = nextSignOutResult
         override fun getRememberedEmployeeId(): String = ""
         override fun isRememberEmployeeIdEnabled(): Boolean = false
         override fun isKeepSignedInEnabled(): Boolean = false

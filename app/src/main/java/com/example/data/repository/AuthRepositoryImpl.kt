@@ -5,8 +5,11 @@ import com.example.domain.model.AuthFailureReason
 import com.example.domain.model.AuthOutcome
 import com.example.domain.model.AuthVerificationState
 import com.example.domain.model.ServerVerifiedUser
+import com.example.domain.model.SignOutResult
 import com.example.domain.repository.AuthRemoteGateway
 import com.example.domain.repository.AuthRepository
+import com.example.domain.repository.AuthSessionReadBlockReason
+import com.example.domain.repository.AuthSessionSnapshot
 import com.example.domain.repository.UserRepository
 import com.example.security.EmployeeIdAuthMapper
 import kotlinx.coroutines.NonCancellable
@@ -19,6 +22,9 @@ class AuthRepositoryImpl(
     private val userRepository: UserRepository,
     private val authPreferences: AuthPreferences
 ) : AuthRepository {
+
+    internal val remoteDataSourceRef: AuthRemoteGateway
+        get() = remoteDataSource
 
     // Short-lived mutex protecting local Room/SharedPreferences mutations and sign-out ordering.
     // Never held across remote network operations.
@@ -34,82 +40,164 @@ class AuthRepositoryImpl(
         val normalizedId = EmployeeIdAuthMapper.normalize(employeeId)
         val startSignOutGen = repoMutex.withLock { signOutGeneration }
 
-        val outcome = remoteDataSource.signInAndVerify(normalizedId, password)
-        if (outcome !is AuthOutcome.Success || !outcome.isServerVerifiedInSession) {
-            return outcome
-        }
+        return remoteDataSource.signInAndVerify(normalizedId, password) { handle ->
+            repoMutex.withLock {
+                val stillOwned = handle.isStillOwned()
+                if (signOutGeneration != startSignOutGen || !stillOwned) {
+                    return@withLock AuthOutcome.Failure(
+                        reason = AuthFailureReason.UID_MISMATCH,
+                        message = if (signOutGeneration != startSignOutGen) {
+                            "تم تسجيل الخروج أثناء عملية تسجيل الدخول."
+                        } else {
+                            "تغيرت جلسة المصادقة أثناء إتمام تسجيل الدخول؛ يرجى المحاولة مجددًا."
+                        }
+                    )
+                }
 
-        val proof = outcome.verificationState as? AuthVerificationState.ServerVerified
-            ?: return AuthOutcome.Failure(
-                reason = AuthFailureReason.UNKNOWN_ERROR,
-                message = "تعذر التحقق من إثبات الجلسة السحابي."
-            )
-
-        return repoMutex.withLock {
-            if (signOutGeneration != startSignOutGen) {
-                return@withLock AuthOutcome.Failure(
-                    reason = AuthFailureReason.UID_MISMATCH,
-                    message = "تم تسجيل الخروج أثناء عملية تسجيل الدخول."
+                userRepository.saveVerifiedUser(
+                    ServerVerifiedUser.fromServerVerification(handle.user, handle.proof)
                 )
-            }
 
-            val liveSession = remoteDataSource.getCurrentSession()
-            if (liveSession == null ||
-                liveSession.uid != proof.uid ||
-                liveSession.email != proof.internalEmail ||
-                liveSession.sessionEpoch != proof.sessionEpoch
-            ) {
-                return@withLock AuthOutcome.Failure(
-                    reason = AuthFailureReason.UID_MISMATCH,
-                    message = "تغيرت جلسة المصادقة أثناء إتمام تسجيل الدخول؛ يرجى المحاولة مجددًا."
-                )
+                withContext(NonCancellable) {
+                    if (!handle.confirmCommit()) {
+                        return@withContext AuthOutcome.Failure(
+                            reason = AuthFailureReason.UID_MISMATCH,
+                            message = "تغيرت جلسة المصادقة قبل اعتماد التحقق السحابي؛ يرجى إعادة التحقق."
+                        )
+                    }
+                    authPreferences.saveLoginPreferences(
+                        employeeId = normalizedId,
+                        rememberEmployeeId = rememberEmployeeId,
+                        keepSignedIn = keepSignedIn
+                    )
+                    AuthOutcome.Success(
+                        user = handle.user,
+                        verificationState = handle.proof
+                    )
+                }
             }
-
-            userRepository.saveVerifiedUser(
-                ServerVerifiedUser.fromServerVerification(outcome.user, proof)
-            )
-            authPreferences.saveLoginPreferences(
-                employeeId = normalizedId,
-                rememberEmployeeId = rememberEmployeeId,
-                keepSignedIn = keepSignedIn
-            )
-            outcome
         }
     }
 
     override suspend fun restorePersistentSession(): AuthOutcome? {
-        val shouldClearSession = repoMutex.withLock {
-            if (!authPreferences.isKeepSignedInEnabled()) {
-                val session = remoteDataSource.getCurrentSession()
-                if (session != null) {
-                    remoteDataSource.safeSignOutIfMatches(
+        val (keepSignedIn, preSnapshot, startSignOutGen) = repoMutex.withLock {
+            Triple(
+                authPreferences.isKeepSignedInEnabled(),
+                remoteDataSource.getCurrentSessionSnapshot(),
+                signOutGeneration
+            )
+        }
+        if (!keepSignedIn) {
+            return when (preSnapshot) {
+                is AuthSessionSnapshot.Authenticated -> {
+                    val session = preSnapshot.session
+                    val canAttemptSignOut = repoMutex.withLock {
+                        signOutGeneration == startSignOutGen && !authPreferences.isKeepSignedInEnabled()
+                    }
+                    if (!canAttemptSignOut) {
+                        return null
+                    }
+                    val signedOut = remoteDataSource.safeSignOutIfMatches(
                         expectedUid = session.uid,
                         expectedEmail = session.email,
                         expectedSessionEpoch = session.sessionEpoch
                     )
+                    if (!signedOut) {
+                        val latestSnapshot = remoteDataSource.getCurrentSessionSnapshot()
+                        if (latestSnapshot is AuthSessionSnapshot.Blocked &&
+                            latestSnapshot.reason != AuthSessionReadBlockReason.UNAUTHENTICATED
+                        ) {
+                            return AuthOutcome.Failure(
+                                reason = AuthFailureReason.AUTH_OPERATION_IN_PROGRESS,
+                                message = "توجد عملية مصادقة قيد التنفيذ أو بانتظار التحقق؛ تعذر إنهاء الجلسة السابقة حاليًا."
+                            )
+                        }
+                    }
+                    null
                 }
-                true
-            } else {
-                false
+                is AuthSessionSnapshot.Blocked -> {
+                    when (preSnapshot.reason) {
+                        AuthSessionReadBlockReason.UNAUTHENTICATED -> null
+                        AuthSessionReadBlockReason.PENDING_VERIFICATION,
+                        AuthSessionReadBlockReason.AUTH_OPERATION_IN_PROGRESS -> AuthOutcome.Failure(
+                            reason = AuthFailureReason.AUTH_OPERATION_IN_PROGRESS,
+                            message = "توجد عملية مصادقة قيد التنفيذ أو بانتظار التحقق؛ تعذر إنهاء الجلسة السابقة حاليًا."
+                        )
+                    }
+                }
             }
-        }
-        if (shouldClearSession) {
-            return null
         }
         return verifyActiveSession()
     }
 
     override suspend fun verifyActiveSession(): AuthOutcome? {
-        val (preSession, startSignOutGen) = repoMutex.withLock {
-            remoteDataSource.getCurrentSession() to signOutGeneration
+        val (preSnapshot, startSignOutGen) = repoMutex.withLock {
+            remoteDataSource.getCurrentSessionSnapshot() to signOutGeneration
         }
-        if (preSession == null) return null
+        val preSession = when (preSnapshot) {
+            is AuthSessionSnapshot.Authenticated -> preSnapshot.session
+            is AuthSessionSnapshot.Blocked -> {
+                return when (preSnapshot.reason) {
+                    AuthSessionReadBlockReason.UNAUTHENTICATED -> null
+                    AuthSessionReadBlockReason.PENDING_VERIFICATION,
+                    AuthSessionReadBlockReason.AUTH_OPERATION_IN_PROGRESS -> AuthOutcome.Failure(
+                        reason = AuthFailureReason.AUTH_OPERATION_IN_PROGRESS,
+                        message = "توجد عملية مصادقة قيد التنفيذ أو بانتظار التحقق؛ تعذر اعتماد الجلسة الانتقالية."
+                    )
+                }
+            }
+        }
 
         val preEmployeeId = EmployeeIdAuthMapper.extractEmployeeIdFromEmail(preSession.email)
-        val outcome = remoteDataSource.verifyCurrentSession() ?: return null
+        val outcome = remoteDataSource.verifyCurrentSession { handle ->
+            repoMutex.withLock {
+                val liveSnapshot = remoteDataSource.getCurrentSessionSnapshot()
+                val liveSession = (liveSnapshot as? AuthSessionSnapshot.Authenticated)?.session
+                val stillOwned = handle.isStillOwned()
+                val sessionStillMatchesPre = signOutGeneration == startSignOutGen &&
+                    stillOwned &&
+                    liveSession != null &&
+                    liveSession.uid == preSession.uid &&
+                    liveSession.email == preSession.email &&
+                    liveSession.sessionEpoch == preSession.sessionEpoch &&
+                    handle.proof.uid == preSession.uid &&
+                    handle.proof.internalEmail == preSession.email &&
+                    handle.proof.sessionEpoch == preSession.sessionEpoch
+
+                if (!sessionStillMatchesPre) {
+                    return@withLock AuthOutcome.Failure(
+                        reason = AuthFailureReason.UID_MISMATCH,
+                        message = "تعارض هوية الجلسة أثناء إعادة التحقق السحابي؛ يرجى إعادة التحقق."
+                    )
+                }
+
+                userRepository.saveVerifiedUser(
+                    ServerVerifiedUser.fromServerVerification(handle.user, handle.proof)
+                )
+
+                withContext(NonCancellable) {
+                    if (!handle.confirmCommit()) {
+                        AuthOutcome.Failure(
+                            reason = AuthFailureReason.UID_MISMATCH,
+                            message = "تغيرت جلسة المصادقة قبل اعتماد التحقق السحابي؛ يرجى إعادة التحقق."
+                        )
+                    } else {
+                        AuthOutcome.Success(
+                            user = handle.user,
+                            verificationState = handle.proof
+                        )
+                    }
+                }
+            }
+        } ?: return null
+
+        if (outcome is AuthOutcome.Success) {
+            return outcome
+        }
 
         return repoMutex.withLock {
-            val liveSession = remoteDataSource.getCurrentSession()
+            val liveSnapshot = remoteDataSource.getCurrentSessionSnapshot()
+            val liveSession = (liveSnapshot as? AuthSessionSnapshot.Authenticated)?.session
             val sessionStillMatchesPre = signOutGeneration == startSignOutGen &&
                 liveSession != null &&
                 liveSession.uid == preSession.uid &&
@@ -117,25 +205,7 @@ class AuthRepositoryImpl(
                 liveSession.sessionEpoch == preSession.sessionEpoch
 
             when (outcome) {
-                is AuthOutcome.Success -> {
-                    val proof = outcome.verificationState as? AuthVerificationState.ServerVerified
-                    if (!sessionStillMatchesPre ||
-                        proof == null ||
-                        !outcome.isServerVerifiedInSession ||
-                        proof.uid != preSession.uid ||
-                        proof.internalEmail != preSession.email ||
-                        proof.sessionEpoch != preSession.sessionEpoch
-                    ) {
-                        return@withLock AuthOutcome.Failure(
-                            reason = AuthFailureReason.UID_MISMATCH,
-                            message = "تعارض هوية الجلسة أثناء إعادة التحقق السحابي؛ يرجى إعادة التحقق."
-                        )
-                    }
-                    userRepository.saveVerifiedUser(
-                        ServerVerifiedUser.fromServerVerification(outcome.user, proof)
-                    )
-                    outcome
-                }
+                is AuthOutcome.Success -> outcome
 
                 is AuthOutcome.Failure -> {
                     when (outcome.reason) {
@@ -174,6 +244,7 @@ class AuthRepositoryImpl(
                         }
 
                         AuthFailureReason.OPERATION_ABORTED,
+                        AuthFailureReason.AUTH_OPERATION_IN_PROGRESS,
                         AuthFailureReason.UNKNOWN_ERROR,
                         AuthFailureReason.INVALID_INPUT -> {
                             // Do NOT treat aborted/unknown transient operations as offline success or account rejection,
@@ -230,13 +301,14 @@ class AuthRepositoryImpl(
         }
     }
 
-    override suspend fun signOut() {
-        withContext(NonCancellable) {
-            repoMutex.withLock {
+    override suspend fun signOut(): SignOutResult {
+        return withContext(NonCancellable) {
+            val reservedSignOutOpSeq = repoMutex.withLock {
                 signOutGeneration++
                 authPreferences.clearKeepSignedIn()
-                remoteDataSource.safeSignOut()
+                remoteDataSource.reserveSignOut()
             }
+            remoteDataSource.completeReservedSignOut(reservedSignOutOpSeq)
         }
     }
 

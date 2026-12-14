@@ -36,11 +36,20 @@ internal interface SupervisionDao {
     @Query("SELECT * FROM administrations")
     fun getAdministrations(): Flow<List<AdministrationEntity>>
 
+    @Query("SELECT * FROM administrations WHERE administrationId = :administrationId LIMIT 1")
+    suspend fun getAdministrationById(administrationId: String): AdministrationEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAdministration(admin: AdministrationEntity)
 
     @Query("SELECT * FROM schools WHERE administrationId = :administrationId")
     fun getSchools(administrationId: String): Flow<List<SchoolEntity>>
+
+    @Query("SELECT * FROM schools")
+    fun getAllSchools(): Flow<List<SchoolEntity>>
+
+    @Query("SELECT * FROM schools WHERE schoolId = :schoolId LIMIT 1")
+    suspend fun getSchoolById(schoolId: String): SchoolEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertSchool(school: SchoolEntity)

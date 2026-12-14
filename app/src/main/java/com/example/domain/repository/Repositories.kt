@@ -1,10 +1,13 @@
 package com.example.domain.repository
 
 import com.example.domain.model.Administration
+import com.example.domain.model.AuthFailureReason
 import com.example.domain.model.AuthOutcome
+import com.example.domain.model.AuthVerificationState
 import com.example.domain.model.MonthlyPlan
 import com.example.domain.model.School
 import com.example.domain.model.ServerVerifiedUser
+import com.example.domain.model.SignOutResult
 import com.example.domain.model.User
 import com.example.domain.model.Visit
 import com.example.security.VisitValidationError
@@ -21,15 +24,99 @@ data class AuthenticatedAuthSession(
     }
 }
 
+enum class AuthSessionReadBlockReason {
+    UNAUTHENTICATED,
+    PENDING_VERIFICATION,
+    AUTH_OPERATION_IN_PROGRESS
+}
+
+sealed interface AuthSessionSnapshot {
+    data class Authenticated(val session: AuthenticatedAuthSession) : AuthSessionSnapshot
+    data class Blocked(val reason: AuthSessionReadBlockReason) : AuthSessionSnapshot
+}
+
 fun interface AuthSessionProvider {
     fun getCurrentSession(): AuthenticatedAuthSession?
+
+    fun getSessionSnapshot(): AuthSessionSnapshot {
+        val session = getCurrentSession()
+        return if (session != null) {
+            AuthSessionSnapshot.Authenticated(session)
+        } else {
+            AuthSessionSnapshot.Blocked(AuthSessionReadBlockReason.UNAUTHENTICATED)
+        }
+    }
 }
+
+data class VerifiedSessionCommitHandle(
+    val user: User,
+    val proof: AuthVerificationState.ServerVerified,
+    val isStillOwned: suspend () -> Boolean,
+    val confirmCommit: suspend () -> Boolean
+)
 
 interface AuthRemoteGateway {
     suspend fun signInAndVerify(rawEmployeeId: String, password: String): AuthOutcome
+
+    suspend fun signInAndVerify(
+        rawEmployeeId: String,
+        password: String,
+        onServerVerifiedBeforeCommit: (suspend (VerifiedSessionCommitHandle) -> AuthOutcome)?
+    ): AuthOutcome {
+        val outcome = signInAndVerify(rawEmployeeId, password)
+        if (onServerVerifiedBeforeCommit != null && outcome is AuthOutcome.Success) {
+            val proof = outcome.verificationState as? AuthVerificationState.ServerVerified
+                ?: return AuthOutcome.Failure(
+                    reason = AuthFailureReason.UNKNOWN_ERROR,
+                    message = "تعذر التحقق من إثبات الجلسة السحابي."
+                )
+            return onServerVerifiedBeforeCommit(
+                VerifiedSessionCommitHandle(
+                    user = outcome.user,
+                    proof = proof,
+                    isStillOwned = { true },
+                    confirmCommit = { true }
+                )
+            )
+        }
+        return outcome
+    }
+
     suspend fun verifyCurrentSession(): AuthOutcome?
+
+    suspend fun verifyCurrentSession(
+        onServerVerifiedBeforeCommit: (suspend (VerifiedSessionCommitHandle) -> AuthOutcome)?
+    ): AuthOutcome? {
+        val outcome = verifyCurrentSession() ?: return null
+        if (onServerVerifiedBeforeCommit != null && outcome is AuthOutcome.Success) {
+            val proof = outcome.verificationState as? AuthVerificationState.ServerVerified
+                ?: return AuthOutcome.Failure(
+                    reason = AuthFailureReason.UNKNOWN_ERROR,
+                    message = "تعذر التحقق من إثبات الجلسة السحابي."
+                )
+            return onServerVerifiedBeforeCommit(
+                VerifiedSessionCommitHandle(
+                    user = outcome.user,
+                    proof = proof,
+                    isStillOwned = { true },
+                    confirmCommit = { true }
+                )
+            )
+        }
+        return outcome
+    }
     fun getCurrentSession(): AuthenticatedAuthSession?
-    suspend fun safeSignOut()
+    fun getCurrentSessionSnapshot(): AuthSessionSnapshot {
+        val session = getCurrentSession()
+        return if (session != null) {
+            AuthSessionSnapshot.Authenticated(session)
+        } else {
+            AuthSessionSnapshot.Blocked(AuthSessionReadBlockReason.UNAUTHENTICATED)
+        }
+    }
+    suspend fun reserveSignOut(): Long
+    suspend fun completeReservedSignOut(signOutOperationSeq: Long): SignOutResult
+    suspend fun safeSignOut(): SignOutResult
     suspend fun safeSignOutIfMatches(
         expectedUid: String,
         expectedEmail: String?,
@@ -43,6 +130,8 @@ interface AuthRemoteGateway {
 
 enum class SaveVisitFailureReason {
     UNAUTHENTICATED,
+    PENDING_AUTH_VERIFICATION,
+    AUTH_OPERATION_IN_PROGRESS,
     INVALID_AUTH_SESSION,
     VERIFIED_USER_NOT_FOUND,
     USER_IDENTITY_MISMATCH,
@@ -72,7 +161,7 @@ interface AuthRepository {
 
     suspend fun restorePersistentSession(): AuthOutcome?
     suspend fun verifyActiveSession(): AuthOutcome?
-    suspend fun signOut()
+    suspend fun signOut(): SignOutResult
     fun getRememberedEmployeeId(): String
     fun isRememberEmployeeIdEnabled(): Boolean
     fun isKeepSignedInEnabled(): Boolean
@@ -92,6 +181,10 @@ interface SupervisionRepository {
     fun getVisits(): Flow<List<Visit>>
     suspend fun saveVisit(visit: Visit, assignmentStatus: String? = null): SaveVisitResult
     fun getAdministrations(): Flow<List<Administration>>
-    fun getSchools(administrationId: String): Flow<List<School>>
+    suspend fun refreshAdministrations(): Result<Unit>
+    suspend fun saveAdministration(administration: Administration, isNew: Boolean): Result<Unit>
+    fun getSchools(administrationId: String? = null): Flow<List<School>>
+    suspend fun refreshSchools(administrationId: String? = null): Result<Unit>
+    suspend fun saveSchool(school: School, isNew: Boolean): Result<Unit>
     fun getMonthlyPlans(administrationId: String): Flow<List<MonthlyPlan>>
 }

@@ -9,10 +9,8 @@ import com.example.presentation.navigation.SupervisorNavGraph
 import com.example.ui.theme.SupervisorTrackingTheme
 
 class MainActivity : ComponentActivity() {
-    private val appContainerLazy = lazy {
-        AppContainer(applicationContext)
-    }
-    private val appContainer: AppContainer by appContainerLazy
+    internal val appContainer: AppContainer
+        get() = (application as SupervisorApplication).appContainer
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -23,12 +21,5 @@ class MainActivity : ComponentActivity() {
                 SupervisorNavGraph(appContainer = appContainer)
             }
         }
-    }
-
-    override fun onDestroy() {
-        if (appContainerLazy.isInitialized()) {
-            appContainer.dispose()
-        }
-        super.onDestroy()
     }
 }

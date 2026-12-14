@@ -15,12 +15,15 @@ import com.example.data.repository.UserRepositoryImpl
 import com.example.domain.model.AuthFailureReason
 import com.example.domain.model.AuthOutcome
 import com.example.domain.model.AuthVerificationState
+import com.example.domain.model.SignOutResult
 import com.example.domain.model.User
 import com.example.domain.model.UserRole
 import com.example.domain.model.Visit
 import com.example.domain.model.VisitSyncStatus
 import com.example.domain.repository.AuthRemoteGateway
 import com.example.domain.repository.AuthSessionProvider
+import com.example.domain.repository.AuthSessionReadBlockReason
+import com.example.domain.repository.AuthSessionSnapshot
 import com.example.domain.repository.AuthenticatedAuthSession
 import com.example.domain.repository.SaveVisitResult
 import com.example.security.VisitValidationError
@@ -113,7 +116,10 @@ class OfflineTrustAndReverificationTest {
         authPrefs = AuthPreferences(context)
         userRepo = UserRepositoryImpl(db.userDao())
         fakeGateway = FakeAuthRemoteGateway()
-        sessionProvider = AuthSessionProvider { fakeGateway.getCurrentSession() }
+        sessionProvider = object : AuthSessionProvider {
+            override fun getCurrentSession(): AuthenticatedAuthSession? = fakeGateway.getCurrentSession()
+            override fun getSessionSnapshot(): AuthSessionSnapshot = fakeGateway.getCurrentSessionSnapshot()
+        }
         authRepo = AuthRepositoryImpl(
             remoteDataSource = fakeGateway,
             userRepository = userRepo,
@@ -441,20 +447,36 @@ class OfflineTrustAndReverificationTest {
             return AuthOutcome.Success(user = user, verificationState = proof)
         }
 
-        override fun getCurrentSession(): AuthenticatedAuthSession? {
+        override fun getCurrentSessionSnapshot(): AuthSessionSnapshot {
             val uid = currentAuthUid ?: run {
                 tracker.onSignedOutIfNeeded()
-                return null
+                return AuthSessionSnapshot.Blocked(AuthSessionReadBlockReason.UNAUTHENTICATED)
             }
             val epoch = tracker.ensureActiveEpoch(uid)
-            return AuthenticatedAuthSession(uid = uid, email = currentAuthEmail, sessionEpoch = epoch)
+            return AuthSessionSnapshot.Authenticated(
+                AuthenticatedAuthSession(uid = uid, email = currentAuthEmail, sessionEpoch = epoch)
+            )
         }
 
-        override suspend fun safeSignOut() {
+        override fun getCurrentSession(): AuthenticatedAuthSession? {
+            return (getCurrentSessionSnapshot() as? AuthSessionSnapshot.Authenticated)?.session
+        }
+
+        override suspend fun reserveSignOut(): Long {
             currentAuthUid = null
             currentAuthEmail = null
             tracker.onSignedOut()
             signedOutCalled = true
+            return 1L
+        }
+
+        override suspend fun completeReservedSignOut(signOutOperationSeq: Long): SignOutResult {
+            return SignOutResult.Completed
+        }
+
+        override suspend fun safeSignOut(): SignOutResult {
+            reserveSignOut()
+            return SignOutResult.Completed
         }
 
         override suspend fun safeSignOutIfMatches(

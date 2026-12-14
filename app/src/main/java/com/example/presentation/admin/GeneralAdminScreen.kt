@@ -1,6 +1,9 @@
 package com.example.presentation.admin
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.*
@@ -8,9 +11,16 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.MainActivity
+import com.example.domain.model.Administration
 import com.example.domain.model.User
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -21,6 +31,40 @@ fun GeneralAdminScreen(
 ) {
     var selectedTab by remember { mutableStateOf(0) }
     val tabs = listOf("الإدارات", "المدارس", "الموجهين", "التقارير")
+
+    val context = LocalContext.current
+    val appContainer = (context as MainActivity).appContainer
+
+    val administrationsViewModel: GeneralAdminAdministrationsViewModel = viewModel(
+        factory = viewModelFactory {
+            initializer {
+                GeneralAdminAdministrationsViewModel(
+                    getAdministrationsUseCase = appContainer.getAdministrationsUseCase,
+                    refreshAdministrationsUseCase = appContainer.refreshAdministrationsUseCase,
+                    saveAdministrationUseCase = appContainer.saveAdministrationUseCase
+                )
+            }
+        }
+    )
+
+    val adminUiState by administrationsViewModel.uiState.collectAsStateWithLifecycle()
+
+    val schoolsViewModel: SchoolsViewModel = viewModel(
+        factory = viewModelFactory {
+            initializer {
+                SchoolsViewModel(
+                    getSchoolsUseCase = appContainer.getSchoolsUseCase,
+                    refreshSchoolsUseCase = appContainer.refreshSchoolsUseCase,
+                    saveSchoolUseCase = appContainer.saveSchoolUseCase,
+                    getAdministrationsUseCase = appContainer.getAdministrationsUseCase,
+                    refreshAdministrationsUseCase = appContainer.refreshAdministrationsUseCase,
+                    initialAdministrationFilter = null
+                )
+            }
+        }
+    )
+
+    val schoolsUiState by schoolsViewModel.uiState.collectAsStateWithLifecycle()
 
     Scaffold(
         topBar = {
@@ -67,6 +111,25 @@ fun GeneralAdminScreen(
                     )
                 }
             }
+        },
+        floatingActionButton = {
+            if (selectedTab == 0) {
+                FloatingActionButton(
+                    onClick = administrationsViewModel::openAddDialog,
+                    modifier = Modifier.testTag("add_administration_fab"),
+                    containerColor = MaterialTheme.colorScheme.primary
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = "إضافة إدارة جديدة")
+                }
+            } else if (selectedTab == 1) {
+                FloatingActionButton(
+                    onClick = schoolsViewModel::openAddDialog,
+                    modifier = Modifier.testTag("add_school_fab"),
+                    containerColor = MaterialTheme.colorScheme.primary
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = "إضافة مدرسة جديدة")
+                }
+            }
         }
     ) { paddingValues ->
         Box(
@@ -76,13 +139,359 @@ fun GeneralAdminScreen(
                 .padding(16.dp)
         ) {
             when (selectedTab) {
-                0 -> AdminTabContent("إدارة الإدارات التعليمية", "إضافة وتعديل ومتابعة الإدارات التعليمية على مستوى النظام.")
-                1 -> AdminTabContent("إدارة المدارس والمعاهد", "ربط المدارس بالإدارات ومتابعة حالتها.")
+                0 -> AdministrationsTabContent(
+                    uiState = adminUiState,
+                    onSearchQueryChange = administrationsViewModel::onSearchQueryChange,
+                    onRefresh = administrationsViewModel::refresh,
+                    onEditClick = administrationsViewModel::openEditDialog,
+                    onDismissDialog = administrationsViewModel::closeDialog,
+                    onIdChange = administrationsViewModel::onDialogIdChange,
+                    onNameChange = administrationsViewModel::onDialogNameChange,
+                    onManagerChange = administrationsViewModel::onDialogManagerChange,
+                    onContactChange = administrationsViewModel::onDialogContactChange,
+                    onActiveChange = administrationsViewModel::onDialogActiveChange,
+                    onSaveClick = administrationsViewModel::saveAdministration,
+                    onClearMessages = administrationsViewModel::clearMessages
+                )
+                1 -> SchoolsTabContent(
+                    uiState = schoolsUiState,
+                    canSelectAdministration = true,
+                    onSearchQueryChange = schoolsViewModel::onSearchQueryChange,
+                    onAdministrationFilterChange = schoolsViewModel::setAdministrationFilter,
+                    onRefresh = schoolsViewModel::refresh,
+                    onEditClick = schoolsViewModel::openEditDialog,
+                    onDismissDialog = schoolsViewModel::closeDialog,
+                    onSchoolIdChange = schoolsViewModel::onDialogSchoolIdChange,
+                    onNameChange = schoolsViewModel::onDialogNameChange,
+                    onTypeChange = schoolsViewModel::onDialogTypeChange,
+                    onAdministrationIdChange = schoolsViewModel::onDialogAdministrationIdChange,
+                    onAddressChange = schoolsViewModel::onDialogAddressChange,
+                    onLatitudeChange = schoolsViewModel::onDialogLatitudeChange,
+                    onLongitudeChange = schoolsViewModel::onDialogLongitudeChange,
+                    onActiveChange = schoolsViewModel::onDialogActiveChange,
+                    onSaveClick = schoolsViewModel::saveSchool,
+                    onClearMessages = schoolsViewModel::clearMessages
+                )
                 2 -> AdminTabContent("إدارة الموجهين والحسابات", "اعتماد الحسابات وتوزيع الصلاحيات.")
                 3 -> AdminTabContent("التقارير والمؤشرات الإدارية", "استخراج التقارير اليومية والشهرية وتصديرها PDF / CSV.")
             }
         }
     }
+}
+
+@Composable
+fun AdministrationsTabContent(
+    uiState: AdministrationsUiState,
+    onSearchQueryChange: (String) -> Unit,
+    onRefresh: () -> Unit,
+    onEditClick: (Administration) -> Unit,
+    onDismissDialog: () -> Unit,
+    onIdChange: (String) -> Unit,
+    onNameChange: (String) -> Unit,
+    onManagerChange: (String) -> Unit,
+    onContactChange: (String) -> Unit,
+    onActiveChange: (Boolean) -> Unit,
+    onSaveClick: () -> Unit,
+    onClearMessages: () -> Unit
+) {
+    val filteredAdministrations = remember(uiState.administrations, uiState.searchQuery) {
+        if (uiState.searchQuery.isBlank()) {
+            uiState.administrations
+        } else {
+            uiState.administrations.filter {
+                it.name.contains(uiState.searchQuery, ignoreCase = true) ||
+                    it.administrationId.contains(uiState.searchQuery, ignoreCase = true) ||
+                    it.managerName.contains(uiState.searchQuery, ignoreCase = true)
+            }
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        OutlinedTextField(
+            value = uiState.searchQuery,
+            onValueChange = onSearchQueryChange,
+            label = { Text("بحث عن إدارة (بالاسم أو المعرّف)") },
+            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("administration_search_input"),
+            singleLine = true
+        )
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        if (uiState.successMessage != null) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("admin_success_banner")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = uiState.successMessage,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = onClearMessages) {
+                        Icon(Icons.Default.Close, contentDescription = "إغلاق")
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+        }
+
+        if (uiState.errorMessage != null) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("admin_error_banner")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = uiState.errorMessage,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = onClearMessages) {
+                        Icon(Icons.Default.Close, contentDescription = "إغلاق")
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+        }
+
+        if (uiState.isRefreshing) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            Spacer(modifier = Modifier.height(8.dp))
+        }
+
+        if (filteredAdministrations.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .weight(1f),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "لا توجد إدارات تعليمية مسجلة.",
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .weight(1f),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(filteredAdministrations, key = { it.administrationId }) { admin ->
+                    AdministrationCard(administration = admin, onEditClick = { onEditClick(admin) })
+                }
+            }
+        }
+    }
+
+    if (uiState.isDialogVisible) {
+        AdministrationDialog(uiState = uiState, onDismiss = onDismissDialog, onIdChange = onIdChange, onNameChange = onNameChange, onManagerChange = onManagerChange, onContactChange = onContactChange, onActiveChange = onActiveChange, onSave = onSaveClick)
+    }
+}
+
+@Composable
+fun AdministrationCard(
+    administration: Administration,
+    onEditClick: () -> Unit
+) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("admin_item_${administration.administrationId}"),
+        shape = RoundedCornerShape(12.dp),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = administration.name,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                IconButton(
+                    onClick = onEditClick,
+                    modifier = Modifier.testTag("edit_admin_${administration.administrationId}")
+                ) {
+                    Icon(Icons.Default.Edit, contentDescription = "تعديل الإدارة")
+                }
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "المعرّف: ${administration.administrationId}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Text(
+                text = "مدير الإدارة: ${administration.managerName}",
+                style = MaterialTheme.typography.bodyMedium
+            )
+            if (administration.contactInfo.isNotBlank()) {
+                Text(
+                    text = "معلومات الاتصال: ${administration.contactInfo}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            Surface(
+                shape = RoundedCornerShape(4.dp),
+                color = if (administration.isActive) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.errorContainer
+            ) {
+                Text(
+                    text = if (administration.isActive) "نشطة" else "معطلة",
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (administration.isActive) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onErrorContainer
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun AdministrationDialog(
+    uiState: AdministrationsUiState,
+    onDismiss: () -> Unit,
+    onIdChange: (String) -> Unit,
+    onNameChange: (String) -> Unit,
+    onManagerChange: (String) -> Unit,
+    onContactChange: (String) -> Unit,
+    onActiveChange: (Boolean) -> Unit,
+    onSave: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(text = if (uiState.isEditing) "تعديل بيانات الإدارة" else "إضافة إدارة تعليمية جديدة")
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                OutlinedTextField(
+                    value = uiState.dialogAdministrationId,
+                    onValueChange = onIdChange,
+                    label = { Text("معرّف الإدارة (Administration ID)") },
+                    enabled = !uiState.isEditing,
+                    singleLine = true,
+                    isError = uiState.idError != null,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("admin_id_input")
+                )
+                if (uiState.idError != null) {
+                    Text(text = uiState.idError, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+
+                OutlinedTextField(
+                    value = uiState.dialogName,
+                    onValueChange = onNameChange,
+                    label = { Text("اسم الإدارة التعليمية") },
+                    singleLine = true,
+                    isError = uiState.nameError != null,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("admin_name_input")
+                )
+                if (uiState.nameError != null) {
+                    Text(text = uiState.nameError, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+
+                OutlinedTextField(
+                    value = uiState.dialogManagerName,
+                    onValueChange = onManagerChange,
+                    label = { Text("اسم مدير الإدارة") },
+                    singleLine = true,
+                    isError = uiState.managerNameError != null,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("admin_manager_input")
+                )
+                if (uiState.managerNameError != null) {
+                    Text(text = uiState.managerNameError, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+
+                OutlinedTextField(
+                    value = uiState.dialogContactInfo,
+                    onValueChange = onContactChange,
+                    label = { Text("معلومات الاتصال (اختياري)") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("admin_contact_input")
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(text = "الإدارة نشطة")
+                    Switch(
+                        checked = uiState.dialogIsActive,
+                        onCheckedChange = onActiveChange,
+                        modifier = Modifier.testTag("admin_active_switch")
+                    )
+                }
+
+                if (uiState.isLoading) {
+                    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(modifier = Modifier.size(32.dp))
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onSave,
+                enabled = !uiState.isLoading,
+                modifier = Modifier.testTag("admin_save_button")
+            ) {
+                Text("حفظ")
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                enabled = !uiState.isLoading
+            ) {
+                Text("إلغاء")
+            }
+        }
+    )
 }
 
 @Composable

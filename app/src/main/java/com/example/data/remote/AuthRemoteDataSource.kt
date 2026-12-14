@@ -3,16 +3,18 @@ package com.example.data.remote
 import com.example.domain.model.AuthFailureReason
 import com.example.domain.model.AuthOutcome
 import com.example.domain.model.AuthVerificationState
+import com.example.domain.model.SignOutResult
 import com.example.domain.repository.AuthRemoteGateway
+import com.example.domain.repository.AuthSessionReadBlockReason
+import com.example.domain.repository.AuthSessionSnapshot
 import com.example.domain.repository.AuthenticatedAuthSession
+import com.example.domain.repository.VerifiedSessionCommitHandle
 import com.example.security.EmployeeIdAuthMapper
 import com.example.security.RemoteUserSnapshotData
 import com.example.security.UserProfileValidationResult
 import com.example.security.UserProfileValidator
 import com.google.firebase.FirebaseNetworkException
 import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
-import com.google.firebase.auth.FirebaseAuthInvalidUserException
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.Source
@@ -20,8 +22,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 
@@ -40,7 +40,7 @@ internal interface UserProfileServerSource {
     suspend fun fetchUserProfileFromServer(employeeId: String): RemoteUserSnapshotData
 }
 
-private class FirebaseAuthBackendClient(
+internal class FirebaseAuthBackendClient(
     private val auth: FirebaseAuth
 ) : AuthBackendClient {
     override val currentUser: AuthBackendUser?
@@ -88,45 +88,75 @@ private class FirestoreServerProfileSource(
 }
 
 class AuthRemoteDataSource internal constructor(
-    private val authClient: AuthBackendClient,
     private val profileSource: UserProfileServerSource,
-    private val sessionTracker: AuthSessionTracker
+    private val sessionTracker: AuthSessionTracker,
+    private val coordinator: AuthSdkOperationCoordinator
 ) : AuthRemoteGateway {
+
+    internal constructor(
+        authClient: AuthBackendClient,
+        profileSource: UserProfileServerSource,
+        sessionTracker: AuthSessionTracker,
+        authCallWaitTimeoutMillis: Long? = 20_000L
+    ) : this(
+        profileSource = profileSource,
+        sessionTracker = sessionTracker,
+        coordinator = AuthSdkOperationCoordinator(
+            authClient = authClient,
+            sessionTracker = sessionTracker,
+            authCallWaitTimeoutMillis = authCallWaitTimeoutMillis
+        )
+    )
 
     internal constructor(
         auth: FirebaseAuth,
         db: FirebaseFirestore,
-        sessionTracker: AuthSessionTracker
+        sessionTracker: AuthSessionTracker,
+        coordinator: AuthSdkOperationCoordinator = AuthSdkOperationCoordinator(
+            authClient = FirebaseAuthBackendClient(auth),
+            sessionTracker = sessionTracker
+        )
     ) : this(
-        authClient = FirebaseAuthBackendClient(auth),
         profileSource = FirestoreServerProfileSource(db),
-        sessionTracker = sessionTracker
+        sessionTracker = sessionTracker,
+        coordinator = coordinator
     )
 
-    // Short-lived mutex protecting local auth state / epoch transitions and conditional sign-out.
-    // Never held across network awaits so signOut() and newer logins are never blocked.
-    private val stateMutex = Mutex()
-    private var latestLoginTicket: Long = 0L
-    private var signOutCounter: Long = 0L
+    internal val sessionTrackerRef: AuthSessionTracker
+        get() = sessionTracker
 
-    override fun getCurrentSession(): AuthenticatedAuthSession? {
-        val currentUser = authClient.currentUser ?: run {
-            sessionTracker.onSignedOutIfNeeded()
-            return null
-        }
-        if (currentUser.uid.isBlank()) {
-            sessionTracker.onSignedOutIfNeeded()
-            return null
-        }
-        val epoch = sessionTracker.ensureActiveEpoch(currentUser.uid)
-        return AuthenticatedAuthSession(
-            uid = currentUser.uid,
-            email = currentUser.email,
-            sessionEpoch = epoch
+    internal val coordinatorRef: AuthSdkOperationCoordinator
+        get() = coordinator
+
+    fun dispose() {
+        coordinator.dispose()
+    }
+
+    override fun getCurrentSessionSnapshot(): AuthSessionSnapshot {
+        val currentUser = coordinator.currentUser
+        return sessionTracker.evaluateSessionAccess(
+            observedUid = currentUser?.uid,
+            observedEmail = currentUser?.email
         )
     }
 
+    override fun getCurrentSession(): AuthenticatedAuthSession? {
+        return (getCurrentSessionSnapshot() as? AuthSessionSnapshot.Authenticated)?.session
+    }
+
     override suspend fun signInAndVerify(rawEmployeeId: String, password: String): AuthOutcome {
+        return signInAndVerify(
+            rawEmployeeId = rawEmployeeId,
+            password = password,
+            onServerVerifiedBeforeCommit = null
+        )
+    }
+
+    override suspend fun signInAndVerify(
+        rawEmployeeId: String,
+        password: String,
+        onServerVerifiedBeforeCommit: (suspend (VerifiedSessionCommitHandle) -> AuthOutcome)?
+    ): AuthOutcome {
         val normalizedId = EmployeeIdAuthMapper.normalize(rawEmployeeId)
         if (!EmployeeIdAuthMapper.isValidNormalizedId(normalizedId)) {
             return AuthOutcome.Failure(
@@ -142,173 +172,122 @@ class AuthRemoteDataSource internal constructor(
         }
 
         val derivedEmail = EmployeeIdAuthMapper.deriveInternalEmail(normalizedId)
-        val (myLoginTicket, startSignOutCount) = stateMutex.withLock {
-            val ticket = ++latestLoginTicket
-            ticket to signOutCounter
+        val signInResult = coordinator.signIn(derivedEmail, password)
+
+        if (signInResult !is CoordinatorSignInResult.Success) {
+            return mapSignInFailure(signInResult)
         }
 
-        val authUser = try {
-            authClient.signInWithEmailAndPassword(derivedEmail, password)
+        try {
+            currentCoroutineContext().ensureActive()
         } catch (e: CancellationException) {
+            withContext(NonCancellable) {
+                coordinator.cleanupCancelledSignIn(
+                    operationSeq = signInResult.operationSeq,
+                    loginTicket = signInResult.loginTicket,
+                    expectedUid = signInResult.user.uid,
+                    expectedEmail = derivedEmail,
+                    expectedSessionEpoch = signInResult.sessionEpoch
+                )
+                coordinator.cleanupSupersededPendingSession(
+                    ownerOperationSeq = signInResult.operationSeq,
+                    ownerLoginTicket = signInResult.loginTicket,
+                    expectedUid = signInResult.user.uid,
+                    expectedEmail = derivedEmail,
+                    expectedSessionEpoch = signInResult.sessionEpoch
+                )
+            }
             throw e
-        } catch (_: FirebaseAuthInvalidUserException) {
-            return AuthOutcome.Failure(
-                reason = AuthFailureReason.INVALID_CREDENTIALS,
-                message = "رقم السجل الوظيفي غير مسجل أو تم تعطيله."
-            )
-        } catch (_: FirebaseAuthInvalidCredentialsException) {
-            return AuthOutcome.Failure(
-                reason = AuthFailureReason.INVALID_CREDENTIALS,
-                message = "رقم السجل الوظيفي أو كلمة المرور غير صحيحة."
-            )
-        } catch (_: FirebaseNetworkException) {
-            return AuthOutcome.Failure(
-                reason = AuthFailureReason.NETWORK_UNAVAILABLE,
-                message = "يتعذر تسجيل الدخول دون اتصال بالإنترنت. يرجى التحقق من الشبكة."
-            )
-        } catch (_: Exception) {
-            return AuthOutcome.Failure(
-                reason = AuthFailureReason.UNKNOWN_ERROR,
-                message = "حدث خطأ غير متوقع أثناء إتمام المصادقة. يرجى المحاولة لاحقًا."
-            )
         }
 
-        var failureOutcome: AuthOutcome.Failure? = null
-        var sessionEpoch = 0L
-
-        stateMutex.withLock {
-            if (authUser == null || authUser.uid.isBlank()) {
-                failureOutcome = AuthOutcome.Failure(
-                    reason = AuthFailureReason.UNKNOWN_ERROR,
-                    message = "تعذر الحصول على بيانات الجلسة بعد المصادقة."
-                )
-                return@withLock
-            }
-
-            if (signOutCounter != startSignOutCount) {
-                if (authClient.currentUser?.uid == authUser.uid) {
-                    authClient.signOut()
-                    sessionTracker.onSignedOutIfNeeded()
-                }
-                failureOutcome = AuthOutcome.Failure(
-                    reason = AuthFailureReason.UID_MISMATCH,
-                    message = "تم تسجيل الخروج أثناء إتمام المصادقة."
-                )
-                return@withLock
-            }
-
-            if (latestLoginTicket != myLoginTicket) {
-                if (authClient.currentUser?.uid == authUser.uid &&
-                    sessionTracker.currentUidOrNull() != authUser.uid
-                ) {
-                    authClient.signOut()
-                    sessionTracker.onSignedOutIfNeeded()
-                }
-                failureOutcome = AuthOutcome.Failure(
-                    reason = AuthFailureReason.UID_MISMATCH,
-                    message = "بدأت عملية تسجيل دخول أحدث؛ تم إلغاء المحاولة السابقة."
-                )
-                return@withLock
-            }
-
-            val liveUser = authClient.currentUser
-            if (liveUser == null || liveUser.uid != authUser.uid) {
-                failureOutcome = AuthOutcome.Failure(
-                    reason = AuthFailureReason.UID_MISMATCH,
-                    message = "تغيرت جلسة المصادقة أثناء إتمام تسجيل الدخول."
-                )
-                return@withLock
-            }
-
-            if (liveUser.email != derivedEmail || authUser.email != derivedEmail) {
-                authClient.signOut()
-                sessionTracker.onSignedOutIfNeeded()
-                failureOutcome = AuthOutcome.Failure(
-                    reason = AuthFailureReason.EMAIL_MISMATCH,
-                    message = "البريد المؤسسي المرتبط بالحساب غير مطابق للصيغة المعيارية."
-                )
-                return@withLock
-            }
-
-            sessionEpoch = sessionTracker.onNewSignIn(authUser.uid)
-        }
-
-        failureOutcome?.let { return it }
-
+        // FirebaseAuth call lock is ALREADY released before querying Firestore Source.SERVER.
         return verifyUserProfileDocument(
-            authUid = authUser!!.uid,
+            authUid = signInResult.user.uid,
             normalizedEmployeeId = normalizedId,
             derivedEmail = derivedEmail,
-            expectedSessionEpoch = sessionEpoch,
+            expectedSessionEpoch = signInResult.sessionEpoch,
             signOutOnTransientError = true,
-            expectedLoginTicket = myLoginTicket
+            expectedLoginTicket = signInResult.loginTicket,
+            expectedOperationSeq = signInResult.operationSeq,
+            onServerVerifiedBeforeCommit = onServerVerifiedBeforeCommit
         )
     }
 
-    override suspend fun verifyCurrentSession(): AuthOutcome? {
-        var authUid = ""
-        var normalizedId = ""
-        var derivedEmail = ""
-        var expectedSessionEpoch = 0L
-        var preFailure: AuthOutcome.Failure? = null
-        var hasSession = true
-
-        stateMutex.withLock {
-            val currentUser = authClient.currentUser
-            if (currentUser == null) {
-                sessionTracker.onSignedOutIfNeeded()
-                hasSession = false
-                return@withLock
-            }
-
-            if (currentUser.uid.isBlank()) {
-                authClient.signOut()
-                sessionTracker.onSignedOutIfNeeded()
-                preFailure = AuthOutcome.Failure(
-                    reason = AuthFailureReason.UID_MISMATCH,
-                    message = "جلسة غير صالحة: معرف المستخدم مفقود."
-                )
-                return@withLock
-            }
-
-            val epoch = sessionTracker.ensureActiveEpoch(currentUser.uid)
-            val extractedId = EmployeeIdAuthMapper.extractEmployeeIdFromEmail(currentUser.email)
-            if (extractedId == null) {
-                signOutIfSessionMatchesLocked(currentUser.uid, currentUser.email, epoch)
-                preFailure = AuthOutcome.Failure(
-                    reason = AuthFailureReason.EMAIL_MISMATCH,
-                    message = "جلسة غير صالحة: البريد المرتبط بالحساب لا يتبع النطاق المؤسسي."
-                )
-                return@withLock
-            }
-
-            val expectedEmail = EmployeeIdAuthMapper.deriveInternalEmail(extractedId)
-            if (currentUser.email != expectedEmail) {
-                signOutIfSessionMatchesLocked(currentUser.uid, currentUser.email, epoch)
-                preFailure = AuthOutcome.Failure(
-                    reason = AuthFailureReason.EMAIL_MISMATCH,
-                    message = "جلسة غير صالحة: البريد المؤسسي للحساب لا يطابق الصيغة المعيارية حرفيًا."
-                )
-                return@withLock
-            }
-
-            authUid = currentUser.uid
-            normalizedId = extractedId
-            derivedEmail = expectedEmail
-            expectedSessionEpoch = epoch
+    private fun mapSignInFailure(result: CoordinatorSignInResult): AuthOutcome.Failure =
+        when (result) {
+            is CoordinatorSignInResult.InvalidCredentials -> AuthOutcome.Failure(
+                reason = AuthFailureReason.INVALID_CREDENTIALS,
+                message = if (result.isInvalidUser) {
+                    "رقم السجل الوظيفي غير مسجل أو تم تعطيله."
+                } else {
+                    "رقم السجل الوظيفي أو كلمة المرور غير صحيحة."
+                }
+            )
+            CoordinatorSignInResult.NetworkUnavailable -> AuthOutcome.Failure(
+                reason = AuthFailureReason.NETWORK_UNAVAILABLE,
+                message = "يتعذر تسجيل الدخول دون اتصال بالإنترنت. يرجى التحقق من الشبكة."
+            )
+            CoordinatorSignInResult.OperationInProgress -> AuthOutcome.Failure(
+                reason = AuthFailureReason.AUTH_OPERATION_IN_PROGRESS,
+                message = "توجد عملية مصادقة قيد التنفيذ حاليًا؛ يرجى المحاولة مرة أخرى بعد لحظات."
+            )
+            CoordinatorSignInResult.Superseded -> AuthOutcome.Failure(
+                reason = AuthFailureReason.UID_MISMATCH,
+                message = "بدأت عملية تسجيل دخول أحدث أو تم تسجيل الخروج؛ تم إلغاء المحاولة السابقة."
+            )
+            CoordinatorSignInResult.EmailMismatch -> AuthOutcome.Failure(
+                reason = AuthFailureReason.EMAIL_MISMATCH,
+                message = "البريد المؤسسي المرتبط بالحساب غير مطابق للصيغة المعيارية."
+            )
+            CoordinatorSignInResult.MissingUser -> AuthOutcome.Failure(
+                reason = AuthFailureReason.UNKNOWN_ERROR,
+                message = "تعذر الحصول على بيانات الجلسة بعد المصادقة."
+            )
+            CoordinatorSignInResult.UnknownError -> AuthOutcome.Failure(
+                reason = AuthFailureReason.UNKNOWN_ERROR,
+                message = "حدث خطأ غير متوقع أثناء إتمام المصادقة. يرجى المحاولة لاحقًا."
+            )
+            is CoordinatorSignInResult.Success -> error("Success cannot be mapped to Failure")
         }
 
-        if (!hasSession) return null
-        preFailure?.let { return it }
+    override suspend fun verifyCurrentSession(): AuthOutcome? {
+        return verifyCurrentSession(onServerVerifiedBeforeCommit = null)
+    }
 
-        return verifyUserProfileDocument(
-            authUid = authUid,
-            normalizedEmployeeId = normalizedId,
-            derivedEmail = derivedEmail,
-            expectedSessionEpoch = expectedSessionEpoch,
-            signOutOnTransientError = false,
-            expectedLoginTicket = null
-        )
+    override suspend fun verifyCurrentSession(
+        onServerVerifiedBeforeCommit: (suspend (VerifiedSessionCommitHandle) -> AuthOutcome)?
+    ): AuthOutcome? {
+        return when (val prep = coordinator.prepareSessionVerification()) {
+            SessionVerificationPrepResult.NoSession -> null
+            is SessionVerificationPrepResult.AuthOperationInProgress -> AuthOutcome.Failure(
+                reason = AuthFailureReason.AUTH_OPERATION_IN_PROGRESS,
+                message = "توجد عملية مصادقة قيد التنفيذ أو بانتظار التحقق؛ تعذر اعتماد الجلسة الانتقالية."
+            )
+            is SessionVerificationPrepResult.InvalidSessionNeedsSignOut -> {
+                if (prep.sessionEpoch == null) {
+                    coordinator.signOutInvalidBlankUidIfPresent()
+                } else {
+                    coordinator.signOutIfMatches(
+                        expectedUid = prep.uid,
+                        expectedEmail = prep.email,
+                        expectedSessionEpoch = prep.sessionEpoch
+                    )
+                }
+                AuthOutcome.Failure(reason = prep.reason, message = prep.message)
+            }
+            is SessionVerificationPrepResult.Ready -> {
+                verifyUserProfileDocument(
+                    authUid = prep.authUid,
+                    normalizedEmployeeId = prep.normalizedEmployeeId,
+                    derivedEmail = prep.derivedEmail,
+                    expectedSessionEpoch = prep.expectedSessionEpoch,
+                    signOutOnTransientError = false,
+                    expectedLoginTicket = null,
+                    expectedOperationSeq = null,
+                    onServerVerifiedBeforeCommit = onServerVerifiedBeforeCommit
+                )
+            }
+        }
     }
 
     private suspend fun verifyUserProfileDocument(
@@ -317,7 +296,9 @@ class AuthRemoteDataSource internal constructor(
         derivedEmail: String,
         expectedSessionEpoch: Long,
         signOutOnTransientError: Boolean,
-        expectedLoginTicket: Long?
+        expectedLoginTicket: Long?,
+        expectedOperationSeq: Long?,
+        onServerVerifiedBeforeCommit: (suspend (VerifiedSessionCommitHandle) -> AuthOutcome)? = null
     ): AuthOutcome {
         val docPath = "users/$normalizedEmployeeId"
         return try {
@@ -331,31 +312,127 @@ class AuthRemoteDataSource internal constructor(
                 expectedInternalEmail = derivedEmail
             )
 
-            withContext(NonCancellable) {
-                stateMutex.withLock {
-                    if (!isSessionStillOwnedLocked(authUid, derivedEmail, expectedSessionEpoch, expectedLoginTicket)) {
-                        return@withLock AuthOutcome.Failure(
-                            reason = AuthFailureReason.UID_MISMATCH,
-                            message = "تغيرت جلسة المصادقة أثناء التحقق السحابي؛ يرجى إعادة التحقق."
+            val stillOwned = withContext(NonCancellable) {
+                coordinator.isSessionStillOwned(
+                    expectedUid = authUid,
+                    expectedEmail = derivedEmail,
+                    expectedSessionEpoch = expectedSessionEpoch,
+                    expectedLoginTicket = expectedLoginTicket,
+                    expectedOperationSeq = expectedOperationSeq
+                ).also { owned ->
+                    if (!owned) {
+                        cleanupSupersededPendingIfNeeded(
+                            expectedOperationSeq = expectedOperationSeq,
+                            expectedLoginTicket = expectedLoginTicket,
+                            authUid = authUid,
+                            derivedEmail = derivedEmail,
+                            expectedSessionEpoch = expectedSessionEpoch
                         )
                     }
+                }
+            }
+            if (!stillOwned) {
+                return sessionChangedFailure("تغيرت جلسة المصادقة أثناء التحقق السحابي؛ يرجى إعادة التحقق.")
+            }
 
-                    when (validation) {
-                        is UserProfileValidationResult.Invalid -> {
-                            signOutIfSessionMatchesLocked(authUid, derivedEmail, expectedSessionEpoch)
-                            AuthOutcome.Failure(
-                                reason = validation.reason,
-                                message = validation.message
-                            )
+            when (validation) {
+                is UserProfileValidationResult.Invalid -> withContext(NonCancellable) {
+                    val signedOut = coordinator.signOutIfMatches(
+                        expectedUid = authUid,
+                        expectedEmail = derivedEmail,
+                        expectedSessionEpoch = expectedSessionEpoch,
+                        expectedLoginTicket = expectedLoginTicket,
+                        expectedOperationSeq = expectedOperationSeq
+                    )
+                    if (!signedOut &&
+                        !coordinator.isSessionStillOwned(
+                            expectedUid = authUid,
+                            expectedEmail = derivedEmail,
+                            expectedSessionEpoch = expectedSessionEpoch,
+                            expectedLoginTicket = expectedLoginTicket,
+                            expectedOperationSeq = expectedOperationSeq
+                        )
+                    ) {
+                        cleanupSupersededPendingIfNeeded(
+                            expectedOperationSeq = expectedOperationSeq,
+                            expectedLoginTicket = expectedLoginTicket,
+                            authUid = authUid,
+                            derivedEmail = derivedEmail,
+                            expectedSessionEpoch = expectedSessionEpoch
+                        )
+                        sessionChangedFailure("تغيرت جلسة المصادقة أثناء التحقق السحابي؛ تم تجاهل النتيجة السابقة.")
+                    } else {
+                        AuthOutcome.Failure(
+                            reason = validation.reason,
+                            message = validation.message
+                        )
+                    }
+                }
+
+                is UserProfileValidationResult.Valid -> {
+                    val verifiedUser = validation.user
+                    val proof = AuthVerificationState.ServerVerified(
+                        uid = verifiedUser.uid,
+                        employeeId = verifiedUser.employeeId,
+                        internalEmail = verifiedUser.internalEmail,
+                        sessionEpoch = expectedSessionEpoch
+                    )
+                    val isStillOwnedLambda: suspend () -> Boolean = {
+                        withContext(NonCancellable) {
+                            coordinator.isSessionStillOwned(
+                                expectedUid = verifiedUser.uid,
+                                expectedEmail = verifiedUser.internalEmail,
+                                expectedSessionEpoch = expectedSessionEpoch,
+                                expectedLoginTicket = expectedLoginTicket,
+                                expectedOperationSeq = expectedOperationSeq
+                            ).also { owned ->
+                                if (!owned) {
+                                    cleanupSupersededPendingIfNeeded(
+                                        expectedOperationSeq = expectedOperationSeq,
+                                        expectedLoginTicket = expectedLoginTicket,
+                                        authUid = authUid,
+                                        derivedEmail = derivedEmail,
+                                        expectedSessionEpoch = expectedSessionEpoch
+                                    )
+                                }
+                            }
                         }
-                        is UserProfileValidationResult.Valid -> {
-                            val verifiedUser = validation.user
-                            val proof = AuthVerificationState.ServerVerified(
-                                uid = verifiedUser.uid,
-                                employeeId = verifiedUser.employeeId,
-                                internalEmail = verifiedUser.internalEmail,
-                                sessionEpoch = expectedSessionEpoch
+                    }
+                    val confirmCommitLambda: suspend () -> Boolean = {
+                        withContext(NonCancellable) {
+                            coordinator.confirmSessionVerified(
+                                expectedUid = verifiedUser.uid,
+                                expectedEmail = verifiedUser.internalEmail,
+                                expectedSessionEpoch = expectedSessionEpoch,
+                                expectedLoginTicket = expectedLoginTicket,
+                                expectedOperationSeq = expectedOperationSeq
+                            ).also { confirmed ->
+                                if (!confirmed) {
+                                    cleanupSupersededPendingIfNeeded(
+                                        expectedOperationSeq = expectedOperationSeq,
+                                        expectedLoginTicket = expectedLoginTicket,
+                                        authUid = authUid,
+                                        derivedEmail = derivedEmail,
+                                        expectedSessionEpoch = expectedSessionEpoch
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (onServerVerifiedBeforeCommit != null) {
+                        onServerVerifiedBeforeCommit(
+                            VerifiedSessionCommitHandle(
+                                user = verifiedUser,
+                                proof = proof,
+                                isStillOwned = isStillOwnedLambda,
+                                confirmCommit = confirmCommitLambda
                             )
+                        )
+                    } else {
+                        if (!confirmCommitLambda()) {
+                            sessionChangedFailure("تغيرت جلسة المصادقة قبل اعتماد التحقق السحابي؛ يرجى إعادة التحقق.")
+                        } else {
                             AuthOutcome.Success(
                                 user = verifiedUser,
                                 verificationState = proof
@@ -365,125 +442,195 @@ class AuthRemoteDataSource internal constructor(
                 }
             }
         } catch (e: CancellationException) {
+            if (signOutOnTransientError && expectedLoginTicket != null) {
+                withContext(NonCancellable) {
+                    val signedOut = coordinator.signOutIfMatches(
+                        expectedUid = authUid,
+                        expectedEmail = derivedEmail,
+                        expectedSessionEpoch = expectedSessionEpoch,
+                        expectedLoginTicket = expectedLoginTicket,
+                        expectedOperationSeq = expectedOperationSeq
+                    )
+                    if (!signedOut) {
+                        cleanupSupersededPendingIfNeeded(
+                            expectedOperationSeq = expectedOperationSeq,
+                            expectedLoginTicket = expectedLoginTicket,
+                            authUid = authUid,
+                            derivedEmail = derivedEmail,
+                            expectedSessionEpoch = expectedSessionEpoch
+                        )
+                    }
+                }
+            }
             throw e
         } catch (e: FirebaseFirestoreException) {
             currentCoroutineContext().ensureActive()
             handleFirestoreError(e, OperationType.GET, docPath)
-            withContext(NonCancellable) {
-                stateMutex.withLock {
-                    if (!isSessionStillOwnedLocked(authUid, derivedEmail, expectedSessionEpoch, expectedLoginTicket)) {
-                        return@withLock AuthOutcome.Failure(
-                            reason = AuthFailureReason.UID_MISMATCH,
-                            message = "تغيرت جلسة المصادقة أثناء التحقق السحابي؛ تم تجاهل النتيجة السابقة."
-                        )
-                    }
-
-                    when (e.code) {
-                        FirebaseFirestoreException.Code.UNAVAILABLE -> {
-                            if (signOutOnTransientError) {
-                                signOutIfSessionMatchesLocked(authUid, derivedEmail, expectedSessionEpoch)
-                            }
-                            AuthOutcome.Failure(
-                                reason = AuthFailureReason.NETWORK_UNAVAILABLE,
-                                message = "تعذر التحقق من الملف الوظيفي لعدم توفر الاتصال بالخادم."
-                            )
-                        }
-                        FirebaseFirestoreException.Code.DEADLINE_EXCEEDED -> {
-                            if (signOutOnTransientError) {
-                                signOutIfSessionMatchesLocked(authUid, derivedEmail, expectedSessionEpoch)
-                            }
-                            AuthOutcome.Failure(
-                                reason = AuthFailureReason.NETWORK_UNAVAILABLE,
-                                message = "انتهت مهلة الاتصال بالخادم أثناء التحقق من الملف الوظيفي."
-                            )
-                        }
-                        FirebaseFirestoreException.Code.PERMISSION_DENIED -> {
-                            signOutIfSessionMatchesLocked(authUid, derivedEmail, expectedSessionEpoch)
-                            AuthOutcome.Failure(
-                                reason = AuthFailureReason.PERMISSION_DENIED,
-                                message = "تم رفض الوصول: بيانات الحساب غير متطابقة أو غير مصرح لها."
-                            )
-                        }
-                        FirebaseFirestoreException.Code.UNAUTHENTICATED -> {
-                            signOutIfSessionMatchesLocked(authUid, derivedEmail, expectedSessionEpoch)
-                            AuthOutcome.Failure(
-                                reason = AuthFailureReason.UID_MISMATCH,
-                                message = "انتهت صلاحية الجلسة على الخادم؛ يرجى إعادة تسجيل الدخول."
-                            )
-                        }
-                        FirebaseFirestoreException.Code.ABORTED,
-                        FirebaseFirestoreException.Code.CANCELLED -> {
-                            if (signOutOnTransientError) {
-                                signOutIfSessionMatchesLocked(authUid, derivedEmail, expectedSessionEpoch)
-                            }
-                            AuthOutcome.Failure(
-                                reason = AuthFailureReason.OPERATION_ABORTED,
-                                message = "تم إيقاف عملية التحقق مؤقتًا قبل اكتمالها؛ يرجى المحاولة مرة أخرى."
-                            )
-                        }
-                        else -> {
-                            if (signOutOnTransientError) {
-                                signOutIfSessionMatchesLocked(authUid, derivedEmail, expectedSessionEpoch)
-                            }
-                            AuthOutcome.Failure(
-                                reason = AuthFailureReason.UNKNOWN_ERROR,
-                                message = "تعذر التحقق من الملف الوظيفي في الوقت الحالي. يرجى المحاولة لاحقًا."
-                            )
-                        }
-                    }
-                }
-            }
-        } catch (e: FirebaseNetworkException) {
-            currentCoroutineContext().ensureActive()
-            handleFirestoreError(e, OperationType.GET, docPath)
-            withContext(NonCancellable) {
-                stateMutex.withLock {
-                    if (!isSessionStillOwnedLocked(authUid, derivedEmail, expectedSessionEpoch, expectedLoginTicket)) {
-                        return@withLock AuthOutcome.Failure(
-                            reason = AuthFailureReason.UID_MISMATCH,
-                            message = "تغيرت جلسة المصادقة أثناء التحقق السحابي."
-                        )
-                    }
-                    if (signOutOnTransientError) {
-                        signOutIfSessionMatchesLocked(authUid, derivedEmail, expectedSessionEpoch)
-                    }
-                    AuthOutcome.Failure(
+            handleVerificationError(
+                authUid = authUid,
+                derivedEmail = derivedEmail,
+                expectedSessionEpoch = expectedSessionEpoch,
+                expectedLoginTicket = expectedLoginTicket,
+                expectedOperationSeq = expectedOperationSeq,
+                signOutOnTransientError = signOutOnTransientError,
+                failureForOwnedSession = when (e.code) {
+                    FirebaseFirestoreException.Code.UNAVAILABLE -> AuthOutcome.Failure(
                         reason = AuthFailureReason.NETWORK_UNAVAILABLE,
                         message = "تعذر التحقق من الملف الوظيفي لعدم توفر الاتصال بالخادم."
                     )
-                }
-            }
+                    FirebaseFirestoreException.Code.DEADLINE_EXCEEDED -> AuthOutcome.Failure(
+                        reason = AuthFailureReason.NETWORK_UNAVAILABLE,
+                        message = "انتهت مهلة الاتصال بالخادم أثناء التحقق من الملف الوظيفي."
+                    )
+                    FirebaseFirestoreException.Code.PERMISSION_DENIED -> AuthOutcome.Failure(
+                        reason = AuthFailureReason.PERMISSION_DENIED,
+                        message = "تم رفض الوصول: بيانات الحساب غير متطابقة أو غير مصرح لها."
+                    )
+                    FirebaseFirestoreException.Code.UNAUTHENTICATED -> AuthOutcome.Failure(
+                        reason = AuthFailureReason.UID_MISMATCH,
+                        message = "انتهت صلاحية الجلسة على الخادم؛ يرجى إعادة تسجيل الدخول."
+                    )
+                    FirebaseFirestoreException.Code.ABORTED,
+                    FirebaseFirestoreException.Code.CANCELLED -> AuthOutcome.Failure(
+                        reason = AuthFailureReason.OPERATION_ABORTED,
+                        message = "تم إيقاف عملية التحقق مؤقتًا قبل اكتمالها؛ يرجى المحاولة مرة أخرى."
+                    )
+                    else -> AuthOutcome.Failure(
+                        reason = AuthFailureReason.UNKNOWN_ERROR,
+                        message = "تعذر التحقق من الملف الوظيفي في الوقت الحالي. يرجى المحاولة لاحقًا."
+                    )
+                },
+                forceSignOut = e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED ||
+                    e.code == FirebaseFirestoreException.Code.UNAUTHENTICATED
+            )
+        } catch (e: FirebaseNetworkException) {
+            currentCoroutineContext().ensureActive()
+            handleFirestoreError(e, OperationType.GET, docPath)
+            handleVerificationError(
+                authUid = authUid,
+                derivedEmail = derivedEmail,
+                expectedSessionEpoch = expectedSessionEpoch,
+                expectedLoginTicket = expectedLoginTicket,
+                expectedOperationSeq = expectedOperationSeq,
+                signOutOnTransientError = signOutOnTransientError,
+                failureForOwnedSession = AuthOutcome.Failure(
+                    reason = AuthFailureReason.NETWORK_UNAVAILABLE,
+                    message = "تعذر التحقق من الملف الوظيفي لعدم توفر الاتصال بالخادم."
+                ),
+                forceSignOut = false
+            )
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
             handleFirestoreError(e, OperationType.GET, docPath)
-            withContext(NonCancellable) {
-                stateMutex.withLock {
-                    if (!isSessionStillOwnedLocked(authUid, derivedEmail, expectedSessionEpoch, expectedLoginTicket)) {
-                        return@withLock AuthOutcome.Failure(
-                            reason = AuthFailureReason.UID_MISMATCH,
-                            message = "تغيرت جلسة المصادقة أثناء التحقق السحابي."
-                        )
-                    }
-                    if (signOutOnTransientError) {
-                        signOutIfSessionMatchesLocked(authUid, derivedEmail, expectedSessionEpoch)
-                    }
-                    AuthOutcome.Failure(
-                        reason = AuthFailureReason.UNKNOWN_ERROR,
-                        message = "حدث خطأ أثناء التحقق من الملف الوظيفي."
-                    )
-                }
-            }
+            handleVerificationError(
+                authUid = authUid,
+                derivedEmail = derivedEmail,
+                expectedSessionEpoch = expectedSessionEpoch,
+                expectedLoginTicket = expectedLoginTicket,
+                expectedOperationSeq = expectedOperationSeq,
+                signOutOnTransientError = signOutOnTransientError,
+                failureForOwnedSession = AuthOutcome.Failure(
+                    reason = AuthFailureReason.UNKNOWN_ERROR,
+                    message = "حدث خطأ أثناء التحقق من الملف الوظيفي."
+                ),
+                forceSignOut = false
+            )
         }
     }
 
-    override suspend fun safeSignOut() {
-        withContext(NonCancellable) {
-            stateMutex.withLock {
-                signOutCounter++
-                authClient.signOut()
-                sessionTracker.onSignedOut()
+    private suspend fun cleanupSupersededPendingIfNeeded(
+        expectedOperationSeq: Long?,
+        expectedLoginTicket: Long?,
+        authUid: String,
+        derivedEmail: String,
+        expectedSessionEpoch: Long
+    ) {
+        if (expectedOperationSeq != null && expectedLoginTicket != null) {
+            coordinator.cleanupSupersededPendingSession(
+                ownerOperationSeq = expectedOperationSeq,
+                ownerLoginTicket = expectedLoginTicket,
+                expectedUid = authUid,
+                expectedEmail = derivedEmail,
+                expectedSessionEpoch = expectedSessionEpoch
+            )
+        }
+    }
+
+    private suspend fun handleVerificationError(
+        authUid: String,
+        derivedEmail: String,
+        expectedSessionEpoch: Long,
+        expectedLoginTicket: Long?,
+        expectedOperationSeq: Long?,
+        signOutOnTransientError: Boolean,
+        failureForOwnedSession: AuthOutcome.Failure,
+        forceSignOut: Boolean
+    ): AuthOutcome.Failure = withContext(NonCancellable) {
+        if (!coordinator.isSessionStillOwned(
+                expectedUid = authUid,
+                expectedEmail = derivedEmail,
+                expectedSessionEpoch = expectedSessionEpoch,
+                expectedLoginTicket = expectedLoginTicket,
+                expectedOperationSeq = expectedOperationSeq
+            )
+        ) {
+            cleanupSupersededPendingIfNeeded(
+                expectedOperationSeq = expectedOperationSeq,
+                expectedLoginTicket = expectedLoginTicket,
+                authUid = authUid,
+                derivedEmail = derivedEmail,
+                expectedSessionEpoch = expectedSessionEpoch
+            )
+            return@withContext sessionChangedFailure("تغيرت جلسة المصادقة أثناء التحقق السحابي؛ تم تجاهل النتيجة السابقة.")
+        }
+
+        if (forceSignOut || signOutOnTransientError) {
+            val signedOut = coordinator.signOutIfMatches(
+                expectedUid = authUid,
+                expectedEmail = derivedEmail,
+                expectedSessionEpoch = expectedSessionEpoch,
+                expectedLoginTicket = expectedLoginTicket,
+                expectedOperationSeq = expectedOperationSeq
+            )
+            if (!signedOut &&
+                !coordinator.isSessionStillOwned(
+                    expectedUid = authUid,
+                    expectedEmail = derivedEmail,
+                    expectedSessionEpoch = expectedSessionEpoch,
+                    expectedLoginTicket = expectedLoginTicket,
+                    expectedOperationSeq = expectedOperationSeq
+                )
+            ) {
+                cleanupSupersededPendingIfNeeded(
+                    expectedOperationSeq = expectedOperationSeq,
+                    expectedLoginTicket = expectedLoginTicket,
+                    authUid = authUid,
+                    derivedEmail = derivedEmail,
+                    expectedSessionEpoch = expectedSessionEpoch
+                )
+                return@withContext sessionChangedFailure("تغيرت جلسة المصادقة أثناء التحقق السحابي؛ تم تجاهل النتيجة السابقة.")
             }
         }
+
+        failureForOwnedSession
+    }
+
+    private fun sessionChangedFailure(message: String): AuthOutcome.Failure =
+        AuthOutcome.Failure(
+            reason = AuthFailureReason.UID_MISMATCH,
+            message = message
+        )
+
+    override suspend fun reserveSignOut(): Long {
+        return coordinator.reserveSignOut()
+    }
+
+    override suspend fun completeReservedSignOut(signOutOperationSeq: Long): SignOutResult {
+        return coordinator.awaitReservedSignOut(signOutOperationSeq)
+    }
+
+    override suspend fun safeSignOut(): SignOutResult {
+        return coordinator.signOut()
     }
 
     override suspend fun safeSignOutIfMatches(
@@ -491,59 +638,20 @@ class AuthRemoteDataSource internal constructor(
         expectedEmail: String?,
         expectedSessionEpoch: Long
     ): Boolean {
-        return withContext(NonCancellable) {
-            stateMutex.withLock {
-                signOutIfSessionMatchesLocked(expectedUid, expectedEmail, expectedSessionEpoch)
-            }
-        }
+        return coordinator.signOutIfMatches(
+            expectedUid = expectedUid,
+            expectedEmail = expectedEmail,
+            expectedSessionEpoch = expectedSessionEpoch
+        )
     }
 
     override fun isSessionOwnedOrEndedWithoutReplacement(
         expectedUid: String,
         expectedSessionEpoch: Long
     ): Boolean {
-        val liveUser = authClient.currentUser
-        if (liveUser != null) {
-            return liveUser.uid == expectedUid &&
-                sessionTracker.isEpochActive(expectedUid, expectedSessionEpoch)
-        }
-        return !sessionTracker.hasSessionBeenReplacedSince(expectedSessionEpoch)
-    }
-
-    private fun isSessionStillOwnedLocked(
-        expectedUid: String,
-        expectedEmail: String,
-        expectedSessionEpoch: Long,
-        expectedLoginTicket: Long?
-    ): Boolean {
-        val liveUser = authClient.currentUser ?: return false
-        if (liveUser.uid != expectedUid || liveUser.email != expectedEmail) {
-            return false
-        }
-        if (!sessionTracker.isEpochActive(expectedUid, expectedSessionEpoch)) {
-            return false
-        }
-        if (expectedLoginTicket != null && latestLoginTicket != expectedLoginTicket) {
-            return false
-        }
-        return true
-    }
-
-    private fun signOutIfSessionMatchesLocked(
-        expectedUid: String,
-        expectedEmail: String?,
-        expectedSessionEpoch: Long
-    ): Boolean {
-        val liveUser = authClient.currentUser ?: return false
-        if (liveUser.uid != expectedUid ||
-            liveUser.email != expectedEmail ||
-            !sessionTracker.isEpochActive(expectedUid, expectedSessionEpoch)
-        ) {
-            return false
-        }
-        signOutCounter++
-        authClient.signOut()
-        sessionTracker.onSignedOutIfMatches(expectedUid, expectedSessionEpoch)
-        return true
+        return coordinator.isSessionOwnedOrEndedWithoutReplacement(
+            expectedUid = expectedUid,
+            expectedSessionEpoch = expectedSessionEpoch
+        )
     }
 }

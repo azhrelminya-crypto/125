@@ -20,6 +20,7 @@ enum class AuthFailureReason {
     ACCOUNT_NOT_APPROVED,
     UNKNOWN_ROLE,
     INVALID_ADMINISTRATION,
+    AUTH_OPERATION_IN_PROGRESS,
     UNKNOWN_ERROR
 }
 
@@ -82,6 +83,14 @@ sealed interface AuthOutcome {
                 verificationState.sessionEpoch > 0L
     }
     data class Failure(val reason: AuthFailureReason, val message: String) : AuthOutcome
+}
+
+sealed interface SignOutResult {
+    data object Completed : SignOutResult
+    data class OperationInProgress(
+        val reason: AuthFailureReason = AuthFailureReason.AUTH_OPERATION_IN_PROGRESS,
+        val message: String = "توجد عملية مصادقة قيد التنفيذ حاليًا؛ تعذر تأكيد اكتمال تسجيل الخروج بعد."
+    ) : SignOutResult
 }
 
 data class User(

@@ -2,6 +2,8 @@ package com.example.domain.usecase
 
 import com.example.domain.model.Administration
 import com.example.domain.model.AuthOutcome
+import com.example.domain.model.School
+import com.example.domain.model.SignOutResult
 import com.example.domain.model.Visit
 import com.example.domain.repository.AuthRepository
 import com.example.domain.repository.SupervisionRepository
@@ -36,8 +38,8 @@ class VerifySessionUseCase(
 class SignOutUseCase(
     private val authRepository: AuthRepository
 ) {
-    suspend operator fun invoke() {
-        authRepository.signOut()
+    suspend operator fun invoke(): SignOutResult {
+        return authRepository.signOut()
     }
 }
 
@@ -54,5 +56,45 @@ class GetAdministrationsUseCase(
 ) {
     operator fun invoke(): Flow<List<Administration>> {
         return supervisionRepository.getAdministrations()
+    }
+}
+
+class RefreshAdministrationsUseCase(
+    private val supervisionRepository: SupervisionRepository
+) {
+    suspend operator fun invoke(): Result<Unit> {
+        return supervisionRepository.refreshAdministrations()
+    }
+}
+
+class SaveAdministrationUseCase(
+    private val supervisionRepository: SupervisionRepository
+) {
+    suspend operator fun invoke(administration: Administration, isNew: Boolean): Result<Unit> {
+        return supervisionRepository.saveAdministration(administration, isNew)
+    }
+}
+
+class GetSchoolsUseCase(
+    private val supervisionRepository: SupervisionRepository
+) {
+    operator fun invoke(administrationId: String? = null): Flow<List<School>> {
+        return supervisionRepository.getSchools(administrationId)
+    }
+}
+
+class RefreshSchoolsUseCase(
+    private val supervisionRepository: SupervisionRepository
+) {
+    suspend operator fun invoke(administrationId: String? = null): Result<Unit> {
+        return supervisionRepository.refreshSchools(administrationId)
+    }
+}
+
+class SaveSchoolUseCase(
+    private val supervisionRepository: SupervisionRepository
+) {
+    suspend operator fun invoke(school: School, isNew: Boolean): Result<Unit> {
+        return supervisionRepository.saveSchool(school, isNew)
     }
 }
