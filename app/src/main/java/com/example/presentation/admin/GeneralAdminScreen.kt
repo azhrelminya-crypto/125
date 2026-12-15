@@ -30,10 +30,30 @@ fun GeneralAdminScreen(
     onLogout: () -> Unit
 ) {
     var selectedTab by remember { mutableStateOf(0) }
-    val tabs = listOf("الإدارات", "المدارس", "الموجهين", "التقارير")
+    val tabs = listOf("الخطط", "الإدارات", "المدارس", "الموجهين", "التقارير")
 
     val context = LocalContext.current
     val appContainer = (context as MainActivity).appContainer
+
+    val monthlyPlansViewModel: com.example.presentation.plans.MonthlyPlansViewModel = viewModel(
+        key = "plans_${currentUser.uid}_${currentUser.role.name}_${currentUser.administrationId}",
+        factory = viewModelFactory {
+            initializer {
+                com.example.presentation.plans.MonthlyPlansViewModel(
+                    observeMonthlyPlansUseCase = appContainer.observeMonthlyPlansUseCase,
+                    observeMonthlyPlanByIdUseCase = appContainer.observeMonthlyPlanByIdUseCase,
+                    refreshMonthlyPlansUseCase = appContainer.refreshMonthlyPlansUseCase,
+                    createMonthlyPlanUseCase = appContainer.createMonthlyPlanUseCase,
+                    updateMonthlyPlanUseCase = appContainer.updateMonthlyPlanUseCase,
+                    changeMonthlyPlanStatusUseCase = appContainer.changeMonthlyPlanStatusUseCase,
+                    getAdministrationsUseCase = appContainer.getAdministrationsUseCase,
+                    getUsersUseCase = appContainer.getUsersUseCase,
+                    currentUser = currentUser,
+                    initialAdministrationFilter = null
+                )
+            }
+        }
+    )
 
     val administrationsViewModel: GeneralAdminAdministrationsViewModel = viewModel(
         factory = viewModelFactory {
@@ -65,6 +85,24 @@ fun GeneralAdminScreen(
     )
 
     val schoolsUiState by schoolsViewModel.uiState.collectAsStateWithLifecycle()
+
+    val usersViewModel: UsersViewModel = viewModel(
+        key = "users_${currentUser.uid}_${currentUser.role.name}_${currentUser.administrationId}",
+        factory = viewModelFactory {
+            initializer {
+                UsersViewModel(
+                    getUsersUseCase = appContainer.getUsersUseCase,
+                    refreshUsersUseCase = appContainer.refreshUsersUseCase,
+                    getAdministrationsUseCase = appContainer.getAdministrationsUseCase,
+                    refreshAdministrationsUseCase = appContainer.refreshAdministrationsUseCase,
+                    currentUser = currentUser,
+                    initialAdministrationFilter = null
+                )
+            }
+        }
+    )
+
+    val usersUiState by usersViewModel.uiState.collectAsStateWithLifecycle()
 
     Scaffold(
         topBar = {
@@ -99,9 +137,10 @@ fun GeneralAdminScreen(
                     NavigationBarItem(
                         icon = {
                             when (index) {
-                                0 -> Icon(Icons.Default.Business, contentDescription = null)
-                                1 -> Icon(Icons.Default.School, contentDescription = null)
-                                2 -> Icon(Icons.Default.People, contentDescription = null)
+                                0 -> Icon(Icons.Default.DateRange, contentDescription = null)
+                                1 -> Icon(Icons.Default.Business, contentDescription = null)
+                                2 -> Icon(Icons.Default.School, contentDescription = null)
+                                3 -> Icon(Icons.Default.People, contentDescription = null)
                                 else -> Icon(Icons.Default.BarChart, contentDescription = null)
                             }
                         },
@@ -113,7 +152,7 @@ fun GeneralAdminScreen(
             }
         },
         floatingActionButton = {
-            if (selectedTab == 0) {
+            if (selectedTab == 1) {
                 FloatingActionButton(
                     onClick = administrationsViewModel::openAddDialog,
                     modifier = Modifier.testTag("add_administration_fab"),
@@ -121,7 +160,7 @@ fun GeneralAdminScreen(
                 ) {
                     Icon(Icons.Default.Add, contentDescription = "إضافة إدارة جديدة")
                 }
-            } else if (selectedTab == 1) {
+            } else if (selectedTab == 2) {
                 FloatingActionButton(
                     onClick = schoolsViewModel::openAddDialog,
                     modifier = Modifier.testTag("add_school_fab"),
@@ -139,7 +178,13 @@ fun GeneralAdminScreen(
                 .padding(16.dp)
         ) {
             when (selectedTab) {
-                0 -> AdministrationsTabContent(
+                0 -> com.example.presentation.plans.MonthlyPlansTabContent(
+                    viewModel = monthlyPlansViewModel,
+                    appContainer = appContainer,
+                    canSelectAdministration = true,
+                    canCreateAndEdit = true
+                )
+                1 -> AdministrationsTabContent(
                     uiState = adminUiState,
                     onSearchQueryChange = administrationsViewModel::onSearchQueryChange,
                     onRefresh = administrationsViewModel::refresh,
@@ -153,7 +198,7 @@ fun GeneralAdminScreen(
                     onSaveClick = administrationsViewModel::saveAdministration,
                     onClearMessages = administrationsViewModel::clearMessages
                 )
-                1 -> SchoolsTabContent(
+                2 -> SchoolsTabContent(
                     uiState = schoolsUiState,
                     canSelectAdministration = true,
                     onSearchQueryChange = schoolsViewModel::onSearchQueryChange,
@@ -172,8 +217,17 @@ fun GeneralAdminScreen(
                     onSaveClick = schoolsViewModel::saveSchool,
                     onClearMessages = schoolsViewModel::clearMessages
                 )
-                2 -> AdminTabContent("إدارة الموجهين والحسابات", "اعتماد الحسابات وتوزيع الصلاحيات.")
-                3 -> AdminTabContent("التقارير والمؤشرات الإدارية", "استخراج التقارير اليومية والشهرية وتصديرها PDF / CSV.")
+                3 -> UsersTabContent(
+                    uiState = usersUiState,
+                    onSearchQueryChange = usersViewModel::onSearchQueryChange,
+                    onRoleFilterChange = usersViewModel::setRoleFilter,
+                    onAdministrationFilterChange = usersViewModel::setAdministrationFilter,
+                    onRefresh = usersViewModel::refresh,
+                    onUserClick = usersViewModel::selectUserForDetail,
+                    onDismissDetail = { usersViewModel.selectUserForDetail(null) },
+                    onClearError = usersViewModel::clearError
+                )
+                4 -> AdminTabContent("التقارير والمؤشرات الإدارية", "استخراج التقارير اليومية والشهرية وتصديرها PDF / CSV.")
             }
         }
     }

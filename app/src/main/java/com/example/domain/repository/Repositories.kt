@@ -5,10 +5,13 @@ import com.example.domain.model.AuthFailureReason
 import com.example.domain.model.AuthOutcome
 import com.example.domain.model.AuthVerificationState
 import com.example.domain.model.MonthlyPlan
+import com.example.domain.model.PlanAssignment
+import com.example.domain.model.PlanHistory
 import com.example.domain.model.School
 import com.example.domain.model.ServerVerifiedUser
 import com.example.domain.model.SignOutResult
 import com.example.domain.model.User
+import com.example.domain.model.UserRole
 import com.example.domain.model.Visit
 import com.example.security.VisitValidationError
 import kotlinx.coroutines.flow.Flow
@@ -175,6 +178,8 @@ interface UserRepository {
         isActive: Boolean? = null,
         isApproved: Boolean? = null
     )
+    fun getUsers(roleFilter: UserRole? = null, administrationFilter: String? = null): Flow<List<User>>
+    suspend fun refreshUsers(): Result<Unit>
 }
 
 interface SupervisionRepository {
@@ -187,4 +192,84 @@ interface SupervisionRepository {
     suspend fun refreshSchools(administrationId: String? = null): Result<Unit>
     suspend fun saveSchool(school: School, isNew: Boolean): Result<Unit>
     fun getMonthlyPlans(administrationId: String): Flow<List<MonthlyPlan>>
+}
+
+interface MonthlyPlanRepository {
+    fun observeMonthlyPlans(
+        administrationId: String? = null,
+        supervisorId: String? = null
+    ): Flow<List<MonthlyPlan>>
+
+    fun observeMonthlyPlanById(planId: String): Flow<MonthlyPlan?>
+
+    suspend fun refreshMonthlyPlans(
+        administrationId: String? = null,
+        supervisorId: String? = null
+    ): Result<Unit>
+
+    suspend fun fetchMonthlyPlanDetails(planId: String): Result<MonthlyPlan?>
+
+    suspend fun createMonthlyPlan(
+        plan: MonthlyPlan,
+        details: String = "إنشاء خطة شهرية جديدة",
+        historyId: String? = null
+    ): Result<MonthlyPlan>
+
+    suspend fun updateMonthlyPlan(
+        plan: MonthlyPlan,
+        expectedVersion: Int,
+        details: String = "تحديث الخطة الشهرية",
+        historyId: String? = null
+    ): Result<MonthlyPlan>
+
+    suspend fun changeMonthlyPlanStatus(
+        planId: String,
+        expectedAdministrationId: String,
+        targetStatus: String,
+        expectedVersion: Int,
+        adminNotes: String? = null,
+        details: String = "تغيير حالة الخطة الشهرية إلى $targetStatus",
+        historyId: String? = null
+    ): Result<MonthlyPlan>
+}
+
+interface PlanAssignmentRepository {
+    fun observeAssignments(
+        planId: String? = null,
+        administrationId: String? = null,
+        supervisorId: String? = null
+    ): Flow<List<PlanAssignment>>
+
+    suspend fun refreshAssignments(
+        planId: String? = null,
+        administrationId: String? = null,
+        supervisorId: String? = null
+    ): Result<Unit>
+
+    suspend fun fetchAssignmentsForPlan(planId: String): Result<List<PlanAssignment>>
+
+    suspend fun createAssignment(
+        assignment: PlanAssignment,
+        details: String = "إضافة تكليف مدرسة إلى الخطة الشهرية",
+        historyId: String? = null
+    ): Result<PlanAssignment>
+
+    suspend fun updateAssignment(
+        assignment: PlanAssignment,
+        expectedVersion: Int,
+        details: String = "تحديث بيانات التكليف",
+        historyId: String? = null
+    ): Result<PlanAssignment>
+}
+
+interface PlanHistoryRepository {
+    fun observePlanHistory(
+        planId: String? = null,
+        administrationId: String? = null
+    ): Flow<List<PlanHistory>>
+
+    suspend fun refreshPlanHistory(
+        planId: String? = null,
+        administrationId: String? = null
+    ): Result<Unit>
 }

@@ -150,6 +150,42 @@ data class School(
     val isActive: Boolean
 )
 
+object MonthlyPlanStatus {
+    const val DRAFT = "DRAFT"
+    const val PENDING_APPROVAL = "PENDING_APPROVAL"
+    const val APPROVED = "APPROVED"
+    const val IN_PROGRESS = "IN_PROGRESS"
+    const val COMPLETED = "COMPLETED"
+    const val OVERDUE = "OVERDUE"
+    const val CANCELLED = "CANCELLED"
+
+    val ALL = setOf(
+        DRAFT,
+        PENDING_APPROVAL,
+        APPROVED,
+        IN_PROGRESS,
+        COMPLETED,
+        OVERDUE,
+        CANCELLED
+    )
+}
+
+object PlanAssignmentStatus {
+    const val UPCOMING = "UPCOMING"
+    const val DUE_TODAY = "DUE_TODAY"
+    const val OVERDUE = "OVERDUE"
+    const val COMPLETED = "COMPLETED"
+    const val EXEMPTED = "EXEMPTED"
+
+    val ALL = setOf(
+        UPCOMING,
+        DUE_TODAY,
+        OVERDUE,
+        COMPLETED,
+        EXEMPTED
+    )
+}
+
 data class MonthlyPlan(
     val planId: String,
     val month: Int,
@@ -158,7 +194,44 @@ data class MonthlyPlan(
     val supervisorId: String,
     val status: String,
     val version: Int,
-    val adminNotes: String?
+    val adminNotes: String?,
+    val createdBy: String? = null,
+    val createdAt: Long? = null,
+    val updatedAt: Long? = null
+) {
+    val hasCompleteFirestoreFields: Boolean
+        get() = !createdBy.isNullOrBlank() &&
+            createdAt != null &&
+            updatedAt != null
+}
+
+data class PlanAssignment(
+    val assignmentId: String,
+    val planId: String,
+    val administrationId: String? = null,
+    val supervisorId: String? = null,
+    val schoolId: String,
+    val targetDate: Long,
+    val status: String,
+    val version: Int? = null,
+    val completedVisitId: String? = null,
+    val updatedAt: Long? = null
+) {
+    val hasCompleteFirestoreFields: Boolean
+        get() = !administrationId.isNullOrBlank() &&
+            !supervisorId.isNullOrBlank() &&
+            version != null &&
+            updatedAt != null
+}
+
+data class PlanHistory(
+    val historyId: String,
+    val planId: String,
+    val administrationId: String,
+    val action: String,
+    val performedBy: String,
+    val details: String,
+    val createdAt: Long
 )
 
 object VisitStatus {

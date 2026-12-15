@@ -2089,6 +2089,14 @@ class AuthSessionConcurrencyHardeningTest {
             ) {
                 userRepo.updateLocalVerificationFlags(employeeId, isActive, isApproved)
             }
+
+            override fun getUsers(
+                roleFilter: UserRole?,
+                administrationFilter: String?
+            ): kotlinx.coroutines.flow.Flow<List<User>> =
+                userRepo.getUsers(roleFilter, administrationFilter)
+
+            override suspend fun refreshUsers(): Result<Unit> = userRepo.refreshUsers()
         }
 
         val controlledAuthRepo = AuthRepositoryImpl(

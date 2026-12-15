@@ -457,8 +457,8 @@ service cloud.firestore {
       allow create: if isAdminOrManagerOf(incoming().administrationId)
         && isValidPlanHistoryDoc(incoming(), historyId)
         && incoming().performedBy == callerEmployeeId()
-        && exists(/databases/$(database)/documents/monthly_plans/$(incoming().planId))
-        && get(/databases/$(database)/documents/monthly_plans/$(incoming().planId)).data.administrationId == incoming().administrationId
+        && existsAfter(/databases/$(database)/documents/monthly_plans/$(incoming().planId))
+        && getAfter(/databases/$(database)/documents/monthly_plans/$(incoming().planId)).data.administrationId == incoming().administrationId
         && incoming().keys().hasAll(['historyId', 'planId', 'administrationId', 'action', 'performedBy', 'details', 'createdAt'])
         && incoming().keys().hasOnly(['historyId', 'planId', 'administrationId', 'action', 'performedBy', 'details', 'createdAt']);
 

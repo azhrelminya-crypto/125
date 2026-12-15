@@ -3,15 +3,23 @@ package com.example.presentation.supervisor
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
+import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.MainActivity
 import com.example.domain.model.User
+import com.example.presentation.plans.MonthlyPlansTabContent
+import com.example.presentation.plans.MonthlyPlansViewModel
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -19,14 +27,40 @@ fun SupervisorScreen(
     currentUser: User,
     onLogout: () -> Unit
 ) {
+    var selectedTab by remember { mutableStateOf(0) }
+    val tabs = listOf("الخطط والتكليفات", "تسجيل الزيارات")
+
+    val context = LocalContext.current
+    val appContainer = (context as MainActivity).appContainer
+
+    val monthlyPlansViewModel: MonthlyPlansViewModel = viewModel(
+        key = "plans_${currentUser.uid}_${currentUser.role.name}_${currentUser.administrationId}",
+        factory = viewModelFactory {
+            initializer {
+                MonthlyPlansViewModel(
+                    observeMonthlyPlansUseCase = appContainer.observeMonthlyPlansUseCase,
+                    observeMonthlyPlanByIdUseCase = appContainer.observeMonthlyPlanByIdUseCase,
+                    refreshMonthlyPlansUseCase = appContainer.refreshMonthlyPlansUseCase,
+                    createMonthlyPlanUseCase = appContainer.createMonthlyPlanUseCase,
+                    updateMonthlyPlanUseCase = appContainer.updateMonthlyPlanUseCase,
+                    changeMonthlyPlanStatusUseCase = appContainer.changeMonthlyPlanStatusUseCase,
+                    getAdministrationsUseCase = appContainer.getAdministrationsUseCase,
+                    getUsersUseCase = appContainer.getUsersUseCase,
+                    currentUser = currentUser,
+                    initialAdministrationFilter = currentUser.administrationId
+                )
+            }
+        }
+    )
+
     Scaffold(
         topBar = {
             TopAppBar(
                 title = {
                     Column {
-                        Text("لوحة الموجه - تسجيل الزيارات", style = MaterialTheme.typography.titleMedium)
+                        Text("لوحة الموجه التربوي", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            text = "${currentUser.fullName} (${currentUser.employeeId})",
+                            text = "${currentUser.fullName} (${currentUser.employeeId}) | إدارة: ${currentUser.administrationId}",
                             style = MaterialTheme.typography.labelSmall
                         )
                     }
@@ -46,34 +80,68 @@ fun SupervisorScreen(
                 )
             )
         },
+        bottomBar = {
+            NavigationBar {
+                tabs.forEachIndexed { index, title ->
+                    NavigationBarItem(
+                        icon = {
+                            when (index) {
+                                0 -> Icon(Icons.Default.DateRange, contentDescription = null)
+                                else -> Icon(Icons.Default.LocationOn, contentDescription = null)
+                            }
+                        },
+                        label = { Text(title) },
+                        selected = selectedTab == index,
+                        onClick = { selectedTab = index }
+                    )
+                }
+            }
+        },
         floatingActionButton = {
-            FloatingActionButton(
-                onClick = { /* Stage 7: Handle visit registration with GPS */ },
-                containerColor = MaterialTheme.colorScheme.primary
-            ) {
-                Icon(Icons.Default.LocationOn, contentDescription = "تسجيل زيارة جديدة")
+            if (selectedTab == 1) {
+                FloatingActionButton(
+                    onClick = { /* Stage 7: Handle visit registration with GPS */ },
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.testTag("record_visit_fab")
+                ) {
+                    Icon(Icons.Default.LocationOn, contentDescription = "تسجيل زيارة جديدة")
+                }
             }
         }
     ) { paddingValues ->
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(paddingValues)
-                .padding(24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center
+                .padding(16.dp)
         ) {
-            Text(
-                text = "الخطط الشهرية والزيارات المكلف بها",
-                style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.Bold
-            )
-            Spacer(modifier = Modifier.height(12.dp))
-            Text(
-                text = "الإدارة التابعة: ${currentUser.administrationId} | تسجيل الزيارات الميدانية مع GPS والتوقيت.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            when (selectedTab) {
+                0 -> MonthlyPlansTabContent(
+                    viewModel = monthlyPlansViewModel,
+                    appContainer = appContainer,
+                    canSelectAdministration = false,
+                    canCreateAndEdit = false
+                )
+                1 -> Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Text(
+                        text = "تسجيل الزيارات الميدانية",
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = "الإدارة التابعة: ${currentUser.administrationId} | تسجيل الزيارات الميدانية مع GPS والتوقيت وحفظها محليًا.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
         }
     }
 }

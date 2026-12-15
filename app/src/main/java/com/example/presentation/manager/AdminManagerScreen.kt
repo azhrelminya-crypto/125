@@ -4,16 +4,14 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Assignment
+import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.School
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -23,6 +21,10 @@ import com.example.MainActivity
 import com.example.domain.model.User
 import com.example.presentation.admin.SchoolsTabContent
 import com.example.presentation.admin.SchoolsViewModel
+import com.example.presentation.admin.UsersTabContent
+import com.example.presentation.admin.UsersViewModel
+import com.example.presentation.plans.MonthlyPlansTabContent
+import com.example.presentation.plans.MonthlyPlansViewModel
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -31,10 +33,30 @@ fun AdminManagerScreen(
     onLogout: () -> Unit
 ) {
     var selectedTab by remember { mutableStateOf(0) }
-    val tabs = listOf("المدارس", "الموجهين", "الخطط والزيارات")
+    val tabs = listOf("الخطط", "المدارس", "الموجهين")
 
     val context = LocalContext.current
     val appContainer = (context as MainActivity).appContainer
+
+    val monthlyPlansViewModel: MonthlyPlansViewModel = viewModel(
+        key = "plans_${currentUser.uid}_${currentUser.role.name}_${currentUser.administrationId}",
+        factory = viewModelFactory {
+            initializer {
+                MonthlyPlansViewModel(
+                    observeMonthlyPlansUseCase = appContainer.observeMonthlyPlansUseCase,
+                    observeMonthlyPlanByIdUseCase = appContainer.observeMonthlyPlanByIdUseCase,
+                    refreshMonthlyPlansUseCase = appContainer.refreshMonthlyPlansUseCase,
+                    createMonthlyPlanUseCase = appContainer.createMonthlyPlanUseCase,
+                    updateMonthlyPlanUseCase = appContainer.updateMonthlyPlanUseCase,
+                    changeMonthlyPlanStatusUseCase = appContainer.changeMonthlyPlanStatusUseCase,
+                    getAdministrationsUseCase = appContainer.getAdministrationsUseCase,
+                    getUsersUseCase = appContainer.getUsersUseCase,
+                    currentUser = currentUser,
+                    initialAdministrationFilter = currentUser.administrationId
+                )
+            }
+        }
+    )
 
     val schoolsViewModel: SchoolsViewModel = viewModel(
         factory = viewModelFactory {
@@ -52,6 +74,24 @@ fun AdminManagerScreen(
     )
 
     val schoolsUiState by schoolsViewModel.uiState.collectAsStateWithLifecycle()
+
+    val usersViewModel: UsersViewModel = viewModel(
+        key = "users_${currentUser.uid}_${currentUser.role.name}_${currentUser.administrationId}",
+        factory = viewModelFactory {
+            initializer {
+                UsersViewModel(
+                    getUsersUseCase = appContainer.getUsersUseCase,
+                    refreshUsersUseCase = appContainer.refreshUsersUseCase,
+                    getAdministrationsUseCase = appContainer.getAdministrationsUseCase,
+                    refreshAdministrationsUseCase = appContainer.refreshAdministrationsUseCase,
+                    currentUser = currentUser,
+                    initialAdministrationFilter = currentUser.administrationId
+                )
+            }
+        }
+    )
+
+    val usersUiState by usersViewModel.uiState.collectAsStateWithLifecycle()
 
     Scaffold(
         topBar = {
@@ -86,9 +126,9 @@ fun AdminManagerScreen(
                     NavigationBarItem(
                         icon = {
                             when (index) {
-                                0 -> Icon(Icons.Default.School, contentDescription = null)
-                                1 -> Icon(Icons.Default.People, contentDescription = null)
-                                else -> Icon(Icons.Default.Assignment, contentDescription = null)
+                                0 -> Icon(Icons.Default.DateRange, contentDescription = null)
+                                1 -> Icon(Icons.Default.School, contentDescription = null)
+                                else -> Icon(Icons.Default.People, contentDescription = null)
                             }
                         },
                         label = { Text(title) },
@@ -99,7 +139,7 @@ fun AdminManagerScreen(
             }
         },
         floatingActionButton = {
-            if (selectedTab == 0) {
+            if (selectedTab == 1) {
                 FloatingActionButton(
                     onClick = { schoolsViewModel.openAddDialog(currentUser.administrationId) },
                     modifier = Modifier.testTag("add_school_fab"),
@@ -117,7 +157,13 @@ fun AdminManagerScreen(
                 .padding(16.dp)
         ) {
             when (selectedTab) {
-                0 -> SchoolsTabContent(
+                0 -> MonthlyPlansTabContent(
+                    viewModel = monthlyPlansViewModel,
+                    appContainer = appContainer,
+                    canSelectAdministration = false,
+                    canCreateAndEdit = true
+                )
+                1 -> SchoolsTabContent(
                     uiState = schoolsUiState,
                     canSelectAdministration = false,
                     onSearchQueryChange = schoolsViewModel::onSearchQueryChange,
@@ -136,24 +182,17 @@ fun AdminManagerScreen(
                     onSaveClick = schoolsViewModel::saveSchool,
                     onClearMessages = schoolsViewModel::clearMessages
                 )
-                1 -> ManagerPlaceholderTab("إدارة الموجهين", "عرض الموجهين التابعين لإدارة ${currentUser.administrationId} وتوزيع المهام.")
-                2 -> ManagerPlaceholderTab("متابعة الخطط والزيارات", "متابعة خطط الموجهين الشهرية وتوثيق الزيارات الميدانية.")
+                2 -> UsersTabContent(
+                    uiState = usersUiState,
+                    onSearchQueryChange = usersViewModel::onSearchQueryChange,
+                    onRoleFilterChange = usersViewModel::setRoleFilter,
+                    onAdministrationFilterChange = usersViewModel::setAdministrationFilter,
+                    onRefresh = usersViewModel::refresh,
+                    onUserClick = usersViewModel::selectUserForDetail,
+                    onDismissDetail = { usersViewModel.selectUserForDetail(null) },
+                    onClearError = usersViewModel::clearError
+                )
             }
         }
-    }
-}
-
-@Composable
-fun ManagerPlaceholderTab(title: String, description: String) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
-    ) {
-        Text(text = title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-        Spacer(modifier = Modifier.height(12.dp))
-        Text(text = description, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }

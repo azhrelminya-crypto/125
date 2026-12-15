@@ -48,16 +48,35 @@ data class MonthlyPlanEntity(
     val supervisorId: String,
     val status: String,
     val version: Int,
-    val adminNotes: String?
+    val adminNotes: String?,
+    val createdBy: String? = null,
+    val createdAt: Long? = null,
+    val updatedAt: Long? = null
 )
 
 @Entity(tableName = "plan_assignments")
 data class PlanAssignmentEntity(
     @PrimaryKey val assignmentId: String,
     val planId: String,
+    val administrationId: String? = null,
+    val supervisorId: String? = null,
     val schoolId: String,
     val targetDate: Long,
-    val status: String
+    val status: String,
+    val version: Int? = null,
+    val completedVisitId: String? = null,
+    val updatedAt: Long? = null
+)
+
+@Entity(tableName = "plan_history")
+data class PlanHistoryEntity(
+    @PrimaryKey val historyId: String,
+    val planId: String,
+    val administrationId: String,
+    val action: String,
+    val performedBy: String,
+    val details: String,
+    val createdAt: Long
 )
 
 @Entity(tableName = "visits")

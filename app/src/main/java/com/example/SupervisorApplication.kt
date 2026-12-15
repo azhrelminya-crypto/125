@@ -32,6 +32,11 @@ class SupervisorApplication : Application() {
         existing?.dispose()
     }
 
+    override fun onCreate() {
+        super.onCreate()
+        com.google.firebase.FirebaseApp.initializeApp(this)
+    }
+
     override fun onTerminate() {
         disposeAppContainer()
         super.onTerminate()
