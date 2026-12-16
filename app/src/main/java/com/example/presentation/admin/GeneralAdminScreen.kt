@@ -56,6 +56,7 @@ fun GeneralAdminScreen(
     )
 
     val administrationsViewModel: GeneralAdminAdministrationsViewModel = viewModel(
+        key = "admins_${currentUser.uid}_${currentUser.role.name}_${currentUser.administrationId}",
         factory = viewModelFactory {
             initializer {
                 GeneralAdminAdministrationsViewModel(
@@ -70,6 +71,7 @@ fun GeneralAdminScreen(
     val adminUiState by administrationsViewModel.uiState.collectAsStateWithLifecycle()
 
     val schoolsViewModel: SchoolsViewModel = viewModel(
+        key = "schools_${currentUser.uid}_${currentUser.role.name}_${currentUser.administrationId}",
         factory = viewModelFactory {
             initializer {
                 SchoolsViewModel(
@@ -96,7 +98,8 @@ fun GeneralAdminScreen(
                     getAdministrationsUseCase = appContainer.getAdministrationsUseCase,
                     refreshAdministrationsUseCase = appContainer.refreshAdministrationsUseCase,
                     currentUser = currentUser,
-                    initialAdministrationFilter = null
+                    initialAdministrationFilter = null,
+                    createSupervisorUseCase = appContainer.createSupervisorUseCase
                 )
             }
         }
@@ -168,6 +171,15 @@ fun GeneralAdminScreen(
                 ) {
                     Icon(Icons.Default.Add, contentDescription = "إضافة مدرسة جديدة")
                 }
+            } else if (selectedTab == 3 && !usersUiState.isAccessDenied) {
+                ExtendedFloatingActionButton(
+                    onClick = usersViewModel::openAddSupervisorDialog,
+                    icon = { Icon(Icons.Default.PersonAdd, contentDescription = null) },
+                    text = { Text("إضافة موجه") },
+                    modifier = Modifier.testTag("add_supervisor_fab"),
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary
+                )
             }
         }
     ) { paddingValues ->
@@ -227,7 +239,18 @@ fun GeneralAdminScreen(
                     onDismissDetail = { usersViewModel.selectUserForDetail(null) },
                     onClearError = usersViewModel::clearError,
                     onSpecializationFilterChange = usersViewModel::setSpecializationFilter,
-                    onStatusFilterChange = usersViewModel::setStatusFilter
+                    onStatusFilterChange = usersViewModel::setStatusFilter,
+                    canCreateSupervisor = true,
+                    onDismissAddDialog = usersViewModel::closeAddSupervisorDialog,
+                    onFormEmployeeIdChange = usersViewModel::onFormEmployeeIdChange,
+                    onFormFullNameChange = usersViewModel::onFormFullNameChange,
+                    onFormAdministrationChange = usersViewModel::onFormAdministrationChange,
+                    onFormSpecializationChange = usersViewModel::onFormSpecializationChange,
+                    onFormPhoneChange = usersViewModel::onFormPhoneChange,
+                    onFormPasswordChange = usersViewModel::onFormPasswordChange,
+                    onToggleFormPasswordVisibility = usersViewModel::onToggleFormPasswordVisibility,
+                    onSubmitCreateSupervisor = usersViewModel::submitCreateSupervisor,
+                    onClearSuccess = usersViewModel::clearSuccessMessage
                 )
                 4 -> AdminTabContent("التقارير والمؤشرات الإدارية", "استخراج التقارير اليومية والشهرية وتصديرها PDF / CSV.")
             }

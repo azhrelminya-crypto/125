@@ -1,6 +1,7 @@
 package com.example.data.repository
 
 import android.database.sqlite.SQLiteConstraintException
+import android.util.Log
 import com.example.data.local.AdministrationEntity
 import com.example.data.local.MonthlyPlanDao
 import com.example.data.local.PlanAssignmentDao
@@ -19,6 +20,9 @@ import com.example.data.remote.PlanRemotePermissionException
 import com.example.data.remote.PlanRemoteServerException
 import com.example.data.remote.PlanRemoteValidationException
 import com.example.data.remote.SchoolRemoteDataSource
+import com.example.data.remote.SupervisorCreationDuplicateException
+import com.example.data.remote.SupervisorCreationRemoteSource
+import com.example.data.remote.SupervisorCreationValidationException
 import com.example.data.remote.UserDirectoryNetworkException
 import com.example.data.remote.UserDirectoryPermissionException
 import com.example.data.remote.UserDirectoryRemoteSource
@@ -44,12 +48,15 @@ import com.example.domain.repository.SaveVisitFailureReason
 import com.example.domain.repository.SaveVisitResult
 import com.example.domain.repository.SupervisionRepository
 import com.example.domain.repository.UserRepository
+import com.example.security.CreateSupervisorRequest
 import com.example.security.EmployeeIdAuthMapper
 import com.example.security.PlanValidationError
 import com.example.security.PlanValidationResult
 import com.example.security.PlanValidator
 import com.example.security.SchoolValidationResult
 import com.example.security.SchoolValidator
+import com.example.security.UserCreationValidationResult
+import com.example.security.UserCreationValidator
 import com.example.security.UserProfileValidationResult
 import com.example.security.UserProfileValidator
 import com.example.security.VisitValidationResult
@@ -65,7 +72,8 @@ import java.util.Locale
 internal class UserRepositoryImpl(
     private val userDao: UserDao,
     private val authSessionProvider: AuthSessionProvider? = null,
-    private val userRemoteDataSource: UserDirectoryRemoteSource? = null
+    private val userRemoteDataSource: UserDirectoryRemoteSource? = null,
+    private val supervisorCreationRemoteSource: SupervisorCreationRemoteSource? = userRemoteDataSource as? SupervisorCreationRemoteSource
 ) : UserRepository {
     override suspend fun getUser(employeeId: String): User? {
         val entity = userDao.getUser(employeeId) ?: return null
@@ -275,6 +283,103 @@ internal class UserRepositoryImpl(
         } catch (e: Exception) {
             Result.failure(UserDirectoryServerException("تعذر تحديث التخزين المحلي لدليل المستخدمين.", e))
         }
+    }
+
+    override suspend fun createSupervisor(request: CreateSupervisorRequest): Result<User> {
+        val session = when (val snapshot = authSessionProvider?.getSessionSnapshot()) {
+            is AuthSessionSnapshot.Authenticated -> snapshot.session
+            is AuthSessionSnapshot.Blocked -> {
+                val message = when (snapshot.reason) {
+                    AuthSessionReadBlockReason.PENDING_VERIFICATION ->
+                        "جلسة المصادقة قيد التحقق السحابي حاليًا؛ تعذر إنشاء حساب الموجه."
+                    AuthSessionReadBlockReason.AUTH_OPERATION_IN_PROGRESS ->
+                        "توجد عملية مصادقة قيد التنفيذ حاليًا؛ يرجى المحاولة بعد لحظات."
+                    AuthSessionReadBlockReason.UNAUTHENTICATED ->
+                        "يجب تسجيل الدخول بحساب المدير العام المعتمد لإنشاء حساب موجه."
+                }
+                return Result.failure(UserDirectoryPermissionException(message))
+            }
+            null -> return Result.failure(
+                UserDirectoryPermissionException("يجب تسجيل الدخول بحساب المدير العام المعتمد لإنشاء حساب موجه.")
+            )
+        }
+
+        val empId = EmployeeIdAuthMapper.extractEmployeeIdFromEmail(session.email)
+            ?: return Result.failure(UserDirectoryPermissionException("بريد جلسة المصادقة غير صالح."))
+        val expectedEmail = EmployeeIdAuthMapper.deriveInternalEmail(empId)
+        if (EmployeeIdAuthMapper.normalizeEmailOrNull(session.email) != expectedEmail) {
+            return Result.failure(UserDirectoryPermissionException("بريد جلسة المصادقة غير مطابق للصيغة المعتمدة."))
+        }
+
+        val remote = userRemoteDataSource
+            ?: return Result.failure(UserDirectoryServerException("الاتصال بالخادم غير متاح لإنشاء حساب الموجه."))
+        val creationRemote = supervisorCreationRemoteSource
+            ?: return Result.failure(UserDirectoryServerException("خدمة إنشاء الموجهين عبر الخادم غير مهيأة."))
+
+        // Verify caller live profile from Source.SERVER before allowing creation
+        val profileResult = remote.fetchCallerProfile(empId)
+        if (profileResult.isFailure) {
+            return Result.failure(
+                profileResult.exceptionOrNull()
+                    ?: UserDirectoryServerException("تعذر التحقق من صلاحيات المدير العام عبر الخادم.")
+            )
+        }
+
+        val snapshotData = profileResult.getOrNull()
+            ?: return Result.failure(UserDirectoryServerException("تعذر قراءة الملف الوظيفي للتحقق من الصلاحية."))
+
+        val callerValidation = UserProfileValidator.validate(
+            data = snapshotData,
+            expectedAuthUid = session.uid,
+            expectedEmployeeId = empId,
+            expectedInternalEmail = expectedEmail
+        )
+        if (callerValidation is UserProfileValidationResult.Invalid) {
+            if (snapshotData.exists &&
+                snapshotData.uid == session.uid &&
+                snapshotData.employeeId == empId
+            ) {
+                updateLocalVerificationFlags(
+                    employeeId = empId,
+                    isActive = snapshotData.isActive ?: false,
+                    isApproved = snapshotData.isApproved ?: false
+                )
+            }
+            return Result.failure(UserDirectoryPermissionException(callerValidation.message))
+        }
+
+        val verifiedCaller = (callerValidation as UserProfileValidationResult.Valid).user
+        userDao.insertUser(domainToEntity(verifiedCaller))
+
+        if (verifiedCaller.role != UserRole.GENERAL_ADMIN) {
+            return Result.failure(
+                UserDirectoryPermissionException("فقط المدير العام يملك صلاحية إضافة موجه جديد.")
+            )
+        }
+
+        val inputValidation = UserCreationValidator.validate(request)
+        if (inputValidation is UserCreationValidationResult.Invalid) {
+            return Result.failure(SupervisorCreationValidationException(inputValidation.message))
+        }
+
+        val validatedInput = (inputValidation as UserCreationValidationResult.Valid).input
+        if (userDao.getUser(validatedInput.employeeId) != null) {
+            return Result.failure(
+                SupervisorCreationDuplicateException("الرقم الوظيفي مسجل مسبقًا في النظام؛ لا يمكن تكراره.")
+            )
+        }
+
+        val createResult = creationRemote.createSupervisor(
+            requesterRole = verifiedCaller.role,
+            input = validatedInput
+        )
+        if (createResult.isFailure) {
+            return createResult
+        }
+
+        val createdUser = createResult.getOrThrow()
+        userDao.insertUser(domainToEntity(createdUser))
+        return Result.success(createdUser)
     }
 
     private fun entityToDomainOrNull(e: UserEntity): User? {
@@ -499,7 +604,13 @@ internal class SupervisionRepositoryImpl(
 
     override suspend fun refreshAdministrations(): Result<Unit> {
         val remote = administrationRemoteDataSource ?: return Result.success(Unit)
-        val result = remote.fetchAdministrations()
+        val caller = resolveLocalAuthenticatedCallerOrNull()
+        val filter = if (caller != null && caller.role != UserRole.GENERAL_ADMIN) {
+            caller.administrationId
+        } else {
+            null
+        }
+        val result = remote.fetchAdministrations(filter)
         if (result.isFailure) {
             return Result.failure(result.exceptionOrNull() ?: Exception("Unknown error"))
         }
@@ -536,22 +647,29 @@ internal class SupervisionRepositoryImpl(
         }
 
         if (isNew) {
-            val existing = supervisionDao.getAdministrationById(administration.administrationId)
+            val existing = supervisionDao.getAdministrationById(administration.administrationId.trim())
             if (existing != null) {
-                return Result.failure(IllegalArgumentException("الإدارة برقم المعرّف '${administration.administrationId}' موجودة مسبقًا."))
+                return Result.failure(IllegalArgumentException("الإدارة برقم المعرّف '${administration.administrationId.trim()}' موجودة مسبقًا."))
             }
         }
 
-        val entity = AdministrationEntity(
+        val cleanAdmin = administration.copy(
             administrationId = administration.administrationId.trim(),
             name = administration.name.trim(),
             managerName = administration.managerName.trim(),
-            contactInfo = administration.contactInfo.trim(),
-            isActive = administration.isActive
+            contactInfo = administration.contactInfo.trim()
+        )
+
+        val entity = AdministrationEntity(
+            administrationId = cleanAdmin.administrationId,
+            name = cleanAdmin.name,
+            managerName = cleanAdmin.managerName,
+            contactInfo = cleanAdmin.contactInfo,
+            isActive = cleanAdmin.isActive
         )
 
         if (administrationRemoteDataSource != null) {
-            val remoteResult = administrationRemoteDataSource.saveAdministration(administration, isNew)
+            val remoteResult = administrationRemoteDataSource.saveAdministration(cleanAdmin, isNew)
             if (remoteResult.isFailure) {
                 return Result.failure(remoteResult.exceptionOrNull() ?: Exception("فشل الحفظ السحابي في Firestore."))
             }
@@ -566,10 +684,11 @@ internal class SupervisionRepositoryImpl(
     }
 
     override fun getSchools(administrationId: String?): Flow<List<School>> {
-        val flow = if (administrationId.isNullOrBlank() || administrationId == "ALL") {
+        val cleanAdminId = administrationId?.trim()
+        val flow = if (cleanAdminId.isNullOrBlank() || cleanAdminId == "ALL") {
             supervisionDao.getAllSchools()
         } else {
-            supervisionDao.getSchools(administrationId)
+            supervisionDao.getSchools(cleanAdminId)
         }
         return flow.map { list ->
             list.map { e ->
@@ -589,30 +708,66 @@ internal class SupervisionRepositoryImpl(
 
     override suspend fun refreshSchools(administrationId: String?): Result<Unit> {
         val remote = schoolRemoteDataSource ?: return Result.success(Unit)
-        val result = remote.fetchSchools()
+        val cleanRequestedAdmin = administrationId?.trim()?.takeIf { it.isNotEmpty() && it != "ALL" }
+        val caller = resolveLocalAuthenticatedCallerOrNull()
+        val effectiveFilter = when (caller?.role) {
+            UserRole.GENERAL_ADMIN -> cleanRequestedAdmin
+            UserRole.ADMINISTRATION_MANAGER, UserRole.SUPERVISOR -> {
+                if (cleanRequestedAdmin != null && cleanRequestedAdmin != caller.administrationId) {
+                    return Result.failure(SecurityException("لا تملك صلاحية قراءة مدارس إدارة تعليمية أخرى."))
+                }
+                caller.administrationId
+            }
+            null -> cleanRequestedAdmin
+        }
+
+        Log.i(
+            "SupervisionRepo",
+            "refreshSchools start: requestedAdmin=${cleanRequestedAdmin ?: "ALL"}, effectiveFilter=${effectiveFilter ?: "ALL"}"
+        )
+
+        val result = remote.fetchSchools(effectiveFilter)
         if (result.isFailure) {
-            return Result.failure(result.exceptionOrNull() ?: Exception("Unknown error"))
+            val err = result.exceptionOrNull() ?: Exception("Unknown error")
+            Log.e(
+                "SupervisionRepo",
+                "refreshSchools failed: effectiveFilter=${effectiveFilter ?: "ALL"}, errorType=${err.javaClass.simpleName}"
+            )
+            return Result.failure(err)
         }
         return try {
             val list = result.getOrNull() ?: emptyList()
+            var savedCount = 0
+            var mismatchCount = 0
+            var activeSavedCount = 0
             for (school in list) {
-                if (administrationId.isNullOrBlank() || administrationId == "ALL" || school.administrationId == administrationId) {
+                val cleanSchoolAdmin = school.administrationId.trim()
+                if (effectiveFilter == null || cleanSchoolAdmin == effectiveFilter) {
                     supervisionDao.insertSchool(
                         SchoolEntity(
-                            schoolId = school.schoolId,
-                            name = school.name,
-                            type = school.type,
-                            administrationId = school.administrationId,
-                            address = school.address,
+                            schoolId = school.schoolId.trim(),
+                            name = school.name.trim(),
+                            type = school.type.trim(),
+                            administrationId = cleanSchoolAdmin,
+                            address = school.address.trim(),
                             latitude = school.latitude,
                             longitude = school.longitude,
                             isActive = school.isActive
                         )
                     )
+                    savedCount++
+                    if (school.isActive) activeSavedCount++
+                } else {
+                    mismatchCount++
                 }
             }
+            Log.i(
+                "SupervisionRepo",
+                "refreshSchools persisted: effectiveFilter=${effectiveFilter ?: "ALL"}, retrieved=${list.size}, saved=$savedCount, activeSaved=$activeSavedCount, adminMismatchSkipped=$mismatchCount"
+            )
             Result.success(Unit)
         } catch (e: Exception) {
+            Log.e("SupervisionRepo", "refreshSchools local save failed: errorType=${e.javaClass.simpleName}")
             Result.failure(e)
         }
     }
@@ -631,15 +786,25 @@ internal class SupervisionRepositoryImpl(
             return Result.failure(SecurityException("الحساب الحالي غير نشط أو غير معتمد."))
         }
 
+        val cleanSchool = school.copy(
+            schoolId = school.schoolId.trim(),
+            name = school.name.trim(),
+            type = school.type.trim(),
+            administrationId = school.administrationId.trim(),
+            address = school.address.trim()
+        )
+
         when (user.role) {
             UserRole.GENERAL_ADMIN -> {
-                val admin = supervisionDao.getAdministrationById(school.administrationId)
-                if (admin == null) {
-                    return Result.failure(IllegalArgumentException("الإدارة التعليمية المحددة '${school.administrationId}' غير موجودة."))
+                if (schoolRemoteDataSource == null) {
+                    val admin = supervisionDao.getAdministrationById(cleanSchool.administrationId)
+                    if (admin == null) {
+                        return Result.failure(IllegalArgumentException("الإدارة التعليمية المحددة '${cleanSchool.administrationId}' غير موجودة."))
+                    }
                 }
             }
             UserRole.ADMINISTRATION_MANAGER -> {
-                if (school.administrationId != user.administrationId) {
+                if (cleanSchool.administrationId != user.administrationId) {
                     return Result.failure(SecurityException("مدير الإدارة يمكنه فقط إدارة المدارس التابعة لإدارته (${user.administrationId})."))
                 }
             }
@@ -649,38 +814,43 @@ internal class SupervisionRepositoryImpl(
         }
 
         val validation = SchoolValidator.validate(
-            schoolId = school.schoolId,
-            name = school.name,
-            type = school.type,
-            administrationId = school.administrationId,
-            address = school.address,
-            latitude = school.latitude,
-            longitude = school.longitude
+            schoolId = cleanSchool.schoolId,
+            name = cleanSchool.name,
+            type = cleanSchool.type,
+            administrationId = cleanSchool.administrationId,
+            address = cleanSchool.address,
+            latitude = cleanSchool.latitude,
+            longitude = cleanSchool.longitude
         )
         if (validation is SchoolValidationResult.Invalid) {
             return Result.failure(IllegalArgumentException(validation.message))
         }
 
         if (isNew) {
-            val existing = supervisionDao.getSchoolById(school.schoolId)
+            val existing = supervisionDao.getSchoolById(cleanSchool.schoolId)
             if (existing != null) {
-                return Result.failure(IllegalArgumentException("المدرسة برقم المعرّف '${school.schoolId}' موجودة مسبقًا."))
+                return Result.failure(IllegalArgumentException("المدرسة برقم المعرّف '${cleanSchool.schoolId}' موجودة مسبقًا."))
             }
         }
 
         val entity = SchoolEntity(
-            schoolId = school.schoolId.trim(),
-            name = school.name.trim(),
-            type = school.type,
-            administrationId = school.administrationId.trim(),
-            address = school.address.trim(),
-            latitude = school.latitude,
-            longitude = school.longitude,
-            isActive = school.isActive
+            schoolId = cleanSchool.schoolId,
+            name = cleanSchool.name,
+            type = cleanSchool.type,
+            administrationId = cleanSchool.administrationId,
+            address = cleanSchool.address,
+            latitude = cleanSchool.latitude,
+            longitude = cleanSchool.longitude,
+            isActive = cleanSchool.isActive
         )
 
         if (schoolRemoteDataSource != null) {
-            val remoteResult = schoolRemoteDataSource.saveSchool(school, isNew)
+            val remoteResult = schoolRemoteDataSource.saveSchool(
+                school = cleanSchool,
+                isNew = isNew,
+                callerRole = user.role,
+                callerAdministrationId = user.administrationId
+            )
             if (remoteResult.isFailure) {
                 return Result.failure(remoteResult.exceptionOrNull() ?: Exception("فشل الحفظ السحابي للمدرسة في Firestore."))
             }
@@ -692,6 +862,14 @@ internal class SupervisionRepositoryImpl(
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    private suspend fun resolveLocalAuthenticatedCallerOrNull(): User? {
+        val session = (authSessionProvider.getSessionSnapshot() as? AuthSessionSnapshot.Authenticated)?.session
+            ?: return null
+        val sessionEmpId = EmployeeIdAuthMapper.extractEmployeeIdFromEmail(session.email) ?: return null
+        val user = userRepository.getUser(sessionEmpId) ?: return null
+        return if (user.uid == session.uid && user.isActive && user.isApproved) user else null
     }
 
     override fun getMonthlyPlans(administrationId: String): Flow<List<MonthlyPlan>> {

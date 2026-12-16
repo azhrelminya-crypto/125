@@ -17,6 +17,7 @@ import com.example.data.remote.MonthlyPlanRemoteDataSource
 import com.example.data.remote.PlanAssignmentRemoteDataSource
 import com.example.data.remote.PlanHistoryRemoteDataSource
 import com.example.data.remote.SchoolRemoteDataSource
+import com.example.data.remote.SupervisorAuthProvisioner
 import com.example.data.remote.UserDirectoryRemoteSource
 import com.example.data.remote.UserRemoteDataSource
 import com.example.data.remote.UserProfileServerSource
@@ -36,6 +37,7 @@ import com.example.domain.repository.UserRepository
 import com.example.domain.usecase.ChangeMonthlyPlanStatusUseCase
 import com.example.domain.usecase.CreateMonthlyPlanUseCase
 import com.example.domain.usecase.CreatePlanAssignmentUseCase
+import com.example.domain.usecase.CreateSupervisorUseCase
 import com.example.domain.usecase.FetchMonthlyPlanDetailsUseCase
 import com.example.domain.usecase.FetchPlanAssignmentsForPlanUseCase
 import com.example.domain.usecase.GetAdministrationsUseCase
@@ -72,7 +74,8 @@ class AppContainer internal constructor(
     private val customUserRemoteDataSource: UserDirectoryRemoteSource? = null,
     private val customMonthlyPlanRemoteDataSource: MonthlyPlanRemoteDataSource? = null,
     private val customPlanAssignmentRemoteDataSource: PlanAssignmentRemoteDataSource? = null,
-    private val customPlanHistoryRemoteDataSource: PlanHistoryRemoteDataSource? = null
+    private val customPlanHistoryRemoteDataSource: PlanHistoryRemoteDataSource? = null,
+    private val customSupervisorAuthProvisioner: SupervisorAuthProvisioner? = null
 ) {
     constructor(context: Context) : this(
         context = context,
@@ -85,7 +88,8 @@ class AppContainer internal constructor(
         customUserRemoteDataSource = null,
         customMonthlyPlanRemoteDataSource = null,
         customPlanAssignmentRemoteDataSource = null,
-        customPlanHistoryRemoteDataSource = null
+        customPlanHistoryRemoteDataSource = null,
+        customSupervisorAuthProvisioner = null
     )
 
     private val appContext = context.applicationContext
@@ -168,11 +172,13 @@ class AppContainer internal constructor(
     }
 
     private val schoolRemoteDataSource: SchoolRemoteDataSource by lazy {
-        customSchoolRemoteDataSource ?: SchoolRemoteDataSource(firestore)
+        customSchoolRemoteDataSource ?: SchoolRemoteDataSource(firestore, authSessionProvider)
     }
 
     private val userRemoteDataSource: UserDirectoryRemoteSource by lazy {
-        customUserRemoteDataSource ?: UserRemoteDataSource(firestore)
+        customUserRemoteDataSource ?: customSupervisorAuthProvisioner?.let { provisioner ->
+            UserRemoteDataSource(firestore, provisioner)
+        } ?: UserRemoteDataSource(firestore, appContext)
     }
 
     private val monthlyPlanRemoteDataSource: MonthlyPlanRemoteDataSource by lazy {
@@ -263,6 +269,7 @@ class AppContainer internal constructor(
     val saveSchoolUseCase: SaveSchoolUseCase by lazy { SaveSchoolUseCase(supervisionRepository) }
     val getUsersUseCase: GetUsersUseCase by lazy { GetUsersUseCase(userRepository) }
     val refreshUsersUseCase: RefreshUsersUseCase by lazy { RefreshUsersUseCase(userRepository) }
+    val createSupervisorUseCase: CreateSupervisorUseCase by lazy { CreateSupervisorUseCase(userRepository) }
 
     val observeMonthlyPlansUseCase: ObserveMonthlyPlansUseCase by lazy {
         ObserveMonthlyPlansUseCase(monthlyPlanRepository)

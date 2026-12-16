@@ -314,11 +314,15 @@ service cloud.firestore {
     // 1. Users: /users/{normalizedEmployeeId}
     match /users/{employeeId} {
       allow get: if isValidNormalizedEmployeeId(employeeId) && isSignedIn() && (
-        (hasValidInternalEmail() && callerEmployeeId() == employeeId && (resource == null || existing().uid == request.auth.uid)) ||
+        (hasValidInternalEmail() && callerEmployeeId() == employeeId) ||
+        isGeneralAdmin() ||
         (resource != null && isAdminOrManagerOf(existing().administrationId))
       );
 
-      allow list: if isAdminOrManagerOf(existing().administrationId);
+      allow list: if isVerifiedActiveUser() && (
+        callerUser().role == 'GENERAL_ADMIN' ||
+        callerUser().role == 'ADMINISTRATION_MANAGER'
+      );
 
       // Only General Admin can create staff profiles for non-GENERAL_ADMIN roles;
       // Firestore 'create' inherently guarantees no existing document can be overwritten.

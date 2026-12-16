@@ -53,11 +53,11 @@ object SchoolValidator {
             errors += SchoolValidationError.INVALID_ADDRESS
         }
 
-        if (latitude < -90.0 || latitude > 90.0) {
+        if (!latitude.isFinite() || latitude < -90.0 || latitude > 90.0) {
             errors += SchoolValidationError.INVALID_LATITUDE
         }
 
-        if (longitude < -180.0 || longitude > 180.0) {
+        if (!longitude.isFinite() || longitude < -180.0 || longitude > 180.0) {
             errors += SchoolValidationError.INVALID_LONGITUDE
         }
 

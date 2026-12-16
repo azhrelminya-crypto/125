@@ -50,7 +50,8 @@ fun PlanAssignmentsView(
     onEditTargetDateChange: (Long) -> Unit,
     onEditStatusChange: (String) -> Unit,
     onSubmitEdit: () -> Unit,
-    onClearMessages: () -> Unit
+    onClearMessages: () -> Unit,
+    onRetryLoadSchools: () -> Unit = {}
 ) {
     BackHandler(onBack = onBackClick)
 
@@ -260,7 +261,8 @@ fun PlanAssignmentsView(
             onSchoolChange = onCreateSchoolChange,
             onTargetDateChange = onCreateTargetDateChange,
             onStatusChange = onCreateStatusChange,
-            onSubmit = onSubmitCreate
+            onSubmit = onSubmitCreate,
+            onRetryLoadSchools = onRetryLoadSchools
         )
     }
 
@@ -271,7 +273,8 @@ fun PlanAssignmentsView(
             onSchoolChange = onEditSchoolChange,
             onTargetDateChange = onEditTargetDateChange,
             onStatusChange = onEditStatusChange,
-            onSubmit = onSubmitEdit
+            onSubmit = onSubmitEdit,
+            onRetryLoadSchools = onRetryLoadSchools
         )
     }
 
@@ -445,7 +448,8 @@ fun CreateAssignmentDialog(
     onSchoolChange: (String) -> Unit,
     onTargetDateChange: (Long) -> Unit,
     onStatusChange: (String) -> Unit,
-    onSubmit: () -> Unit
+    onSubmit: () -> Unit,
+    onRetryLoadSchools: () -> Unit = {}
 ) {
     var schoolDropdownExpanded by remember { mutableStateOf(false) }
     var targetDateString by remember { mutableStateOf(SimpleDateFormat("yyyy/MM/dd", Locale.US).format(Date(uiState.createTargetDateMillis))) }
@@ -460,35 +464,44 @@ fun CreateAssignmentDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                SchoolsDiagnosticSection(
+                    uiState = uiState,
+                    onRetryLoadSchools = onRetryLoadSchools,
+                    showLoadingAndEmptyState = true
+                )
+
                 // School Selector
-                ExposedDropdownMenuBox(
-                    expanded = schoolDropdownExpanded,
-                    onExpandedChange = { schoolDropdownExpanded = !schoolDropdownExpanded }
-                ) {
-                    val selectedSchool = uiState.availableSchools.firstOrNull { it.schoolId == uiState.createSchoolId }
-                    OutlinedTextField(
-                        value = selectedSchool?.name ?: uiState.createSchoolId,
-                        onValueChange = {},
-                        readOnly = true,
-                        label = { Text("المدرسة أو المعهد") },
-                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = schoolDropdownExpanded) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .menuAnchor()
-                            .testTag("create_assignment_school_dropdown")
-                    )
-                    ExposedDropdownMenu(
+                if (uiState.availableSchools.isNotEmpty()) {
+                    ExposedDropdownMenuBox(
                         expanded = schoolDropdownExpanded,
-                        onDismissRequest = { schoolDropdownExpanded = false }
+                        onExpandedChange = { schoolDropdownExpanded = !schoolDropdownExpanded }
                     ) {
-                        uiState.availableSchools.forEach { s ->
-                            DropdownMenuItem(
-                                text = { Text("${s.name} (${s.schoolId})") },
-                                onClick = {
-                                    onSchoolChange(s.schoolId)
-                                    schoolDropdownExpanded = false
-                                }
-                            )
+                        val selectedSchool = uiState.availableSchools.firstOrNull { it.schoolId == uiState.createSchoolId }
+                        OutlinedTextField(
+                            value = selectedSchool?.name ?: uiState.createSchoolId,
+                            onValueChange = {},
+                            readOnly = true,
+                            label = { Text("المدرسة أو المعهد") },
+                            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = schoolDropdownExpanded) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .menuAnchor(MenuAnchorType.PrimaryNotEditable, enabled = true)
+                                .testTag("create_assignment_school_dropdown")
+                        )
+                        ExposedDropdownMenu(
+                            expanded = schoolDropdownExpanded,
+                            onDismissRequest = { schoolDropdownExpanded = false }
+                        ) {
+                            uiState.availableSchools.forEach { s ->
+                                DropdownMenuItem(
+                                    text = { Text("${s.name} (${s.schoolId})") },
+                                    onClick = {
+                                        onSchoolChange(s.schoolId)
+                                        schoolDropdownExpanded = false
+                                    },
+                                    modifier = Modifier.testTag("create_assignment_school_option_${s.schoolId}")
+                                )
+                            }
                         }
                     }
                 }
@@ -524,7 +537,7 @@ fun CreateAssignmentDialog(
                         trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = statusDropdownExpanded) },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .menuAnchor()
+                            .menuAnchor(MenuAnchorType.PrimaryNotEditable, enabled = true)
                             .testTag("create_assignment_status_dropdown")
                     )
                     ExposedDropdownMenu(
@@ -581,7 +594,8 @@ fun EditAssignmentDialog(
     onSchoolChange: (String) -> Unit,
     onTargetDateChange: (Long) -> Unit,
     onStatusChange: (String) -> Unit,
-    onSubmit: () -> Unit
+    onSubmit: () -> Unit,
+    onRetryLoadSchools: () -> Unit = {}
 ) {
     val asg = uiState.editingAssignment ?: return
     var schoolDropdownExpanded by remember { mutableStateOf(false) }
@@ -597,6 +611,12 @@ fun EditAssignmentDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                SchoolsDiagnosticSection(
+                    uiState = uiState,
+                    onRetryLoadSchools = onRetryLoadSchools,
+                    showLoadingAndEmptyState = uiState.availableSchools.isEmpty() || uiState.schoolsErrorMessage != null || uiState.isSchoolsLoading
+                )
+
                 ExposedDropdownMenuBox(
                     expanded = schoolDropdownExpanded,
                     onExpandedChange = { schoolDropdownExpanded = !schoolDropdownExpanded }
@@ -610,7 +630,7 @@ fun EditAssignmentDialog(
                         trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = schoolDropdownExpanded) },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .menuAnchor()
+                            .menuAnchor(MenuAnchorType.PrimaryNotEditable, enabled = true)
                             .testTag("edit_assignment_school_dropdown")
                     )
                     ExposedDropdownMenu(
@@ -658,7 +678,7 @@ fun EditAssignmentDialog(
                         trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = statusDropdownExpanded) },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .menuAnchor()
+                            .menuAnchor(MenuAnchorType.PrimaryNotEditable, enabled = true)
                             .testTag("edit_assignment_status_dropdown")
                     )
                     ExposedDropdownMenu(
@@ -724,3 +744,111 @@ fun getAssignmentStatusColors(status: String): Pair<Color, Color> = when (status
     PlanAssignmentStatus.EXEMPTED -> Color(0xFFECEFF1) to Color(0xFF546E7A)
     else -> Color(0xFFEEEEEE) to Color(0xFF212121)
 }
+
+@Composable
+private fun SchoolsDiagnosticSection(
+    uiState: PlanAssignmentsUiState,
+    onRetryLoadSchools: () -> Unit,
+    showLoadingAndEmptyState: Boolean
+) {
+    if (!showLoadingAndEmptyState) return
+
+    Text(
+        text = "الإدارة: ${uiState.planAdministrationId} | مسترجع: ${uiState.schoolsRetrievedCount} | نشط متاح: ${uiState.schoolsFilteredCount}",
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.testTag("create_assignment_schools_diagnostic")
+    )
+
+    if (uiState.isSchoolsLoading) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("create_assignment_schools_loading"),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            Text(
+                text = "جاري تحميل مدارس الإدارة (${uiState.planAdministrationId}) من الخادم...",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary
+            )
+        }
+    }
+
+    if (uiState.schoolsErrorMessage != null) {
+        val statusLabel = when (uiState.schoolsLoadStatus) {
+            SchoolsLoadDiagnosticStatus.NETWORK_OR_DNS_ERROR -> "خطأ اتصال / DNS"
+            SchoolsLoadDiagnosticStatus.PERMISSION_DENIED_ERROR -> "خطأ صلاحيات (PERMISSION_DENIED)"
+            else -> "خطأ تحميل"
+        }
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("create_assignment_schools_error")
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "$statusLabel${uiState.schoolsErrorCode?.let { " ($it)" } ?: ""}",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onErrorContainer
+                )
+                Text(
+                    text = uiState.schoolsErrorMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer
+                )
+                OutlinedButton(
+                    onClick = onRetryLoadSchools,
+                    enabled = !uiState.isSchoolsLoading,
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("create_assignment_retry_schools_btn")
+                ) {
+                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("إعادة تحميل المدارس")
+                }
+            }
+        }
+    } else if (!uiState.isSchoolsLoading && uiState.availableSchools.isEmpty()) {
+        val emptyMessage = when (uiState.schoolsLoadStatus) {
+            SchoolsLoadDiagnosticStatus.FILTERED_OUT_IN_APP ->
+                "تم استرجاع ${uiState.schoolsRetrievedCount} مدرسة للإدارة (${uiState.planAdministrationId})، ولكن لم يتبقَّ أي مدرسة بعد التصفية (تحقق من تفعيل isActive وتطابق administrationId)."
+            SchoolsLoadDiagnosticStatus.EMPTY_FROM_SERVER ->
+                "نجح الاستعلام من الخادم وأرجع 0 مدارس تابعة للإدارة (${uiState.planAdministrationId})."
+            else ->
+                "لا توجد مدارس أو معاهد نشطة مسجلة تابعة لهذه الإدارة (${uiState.planAdministrationId})."
+        }
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = emptyMessage,
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.testTag("create_assignment_no_schools_warning")
+            )
+            OutlinedButton(
+                onClick = onRetryLoadSchools,
+                enabled = !uiState.isSchoolsLoading,
+                modifier = Modifier
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("create_assignment_retry_schools_btn")
+            ) {
+                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("إعادة تحميل المدارس")
+            }
+        }
+    }
+}
+

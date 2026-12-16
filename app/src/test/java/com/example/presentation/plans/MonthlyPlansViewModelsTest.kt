@@ -20,6 +20,9 @@ import com.example.data.remote.RawMonthlyPlanDocument
 import com.example.data.remote.RawPlanAssignmentDocument
 import com.example.data.remote.RawPlanHistoryDocument
 import com.example.data.remote.RawSchoolReference
+import com.example.data.remote.RemoteSchoolServerMetadata
+import com.example.data.remote.SchoolFirestoreGateway
+import com.example.data.remote.SchoolRemoteDataSource
 import com.example.data.remote.UserDirectoryRemoteSource
 import com.example.data.repository.MonthlyPlanRepositoryImpl
 import com.example.data.repository.PlanAssignmentRepositoryImpl
@@ -31,6 +34,7 @@ import com.example.domain.model.MonthlyPlanStatus
 import com.example.domain.model.PlanAssignment
 import com.example.domain.model.PlanAssignmentStatus
 import com.example.domain.model.PlanHistory
+import com.example.domain.model.School
 import com.example.domain.model.User
 import com.example.domain.model.UserRole
 import com.example.domain.repository.AuthSessionProvider
@@ -50,10 +54,12 @@ import com.example.domain.usecase.ObservePlanAssignmentsUseCase
 import com.example.domain.usecase.ObservePlanHistoryUseCase
 import com.example.domain.usecase.RefreshMonthlyPlansUseCase
 import com.example.domain.usecase.RefreshPlanHistoryUseCase
+import com.example.domain.usecase.RefreshSchoolsUseCase
 import com.example.domain.usecase.UpdateMonthlyPlanUseCase
 import com.example.domain.usecase.UpdatePlanAssignmentUseCase
 import com.example.security.RemoteUserSnapshotData
 import com.google.firebase.Timestamp
+import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
@@ -792,6 +798,7 @@ class MonthlyPlansViewModelsTest {
     @Test
     fun testPlanAssignmentsManagementAndSupervisorBlocked() = runTest {
         setSessionUser(managerUser)
+        putRemotePlan("plan_east_01", "admin_east", "supeast1", status = MonthlyPlanStatus.APPROVED)
 
         val asgVm = PlanAssignmentsViewModel(
             observePlanAssignmentsUseCase = observePlanAssignmentsUseCase,
@@ -962,6 +969,7 @@ class MonthlyPlansViewModelsTest {
     @Test
     fun testUserSwitchingFlowIsolationWithoutStateBleed() = runTest {
         setSessionUser(adminUser)
+        putRemotePlan("plan_west_secret", "admin_west", "supwest1")
         runBlocking {
             db.monthlyPlanDao().insertMonthlyPlans(listOf(
                 MonthlyPlanEntity(
@@ -1127,7 +1135,7 @@ class MonthlyPlansViewModelsTest {
         asgVm.submitCreateAssignment()
         advanceUntilIdle()
 
-        assertTrue(asgVm.uiState.value.createFormError!!.contains("يوجد تكليف آخر مسجل لنفس المدرسة في نفس التاريخ"))
+        assertTrue(asgVm.uiState.value.createFormError!!.contains("يوجد تكليف مسجل بالفعل لهذه المدرسة في نفس التاريخ"))
         assertEquals(1, asgVm.uiState.value.assignments.size)
 
         // 4. Completed assignment editing blocked
@@ -1154,5 +1162,270 @@ class MonthlyPlansViewModelsTest {
         asgVm.openEditDialog(completedAsg!!)
         assertFalse(asgVm.uiState.value.isEditDialogVisible)
         assertTrue(asgVm.uiState.value.errorMessage!!.contains("لا يمكن تعديل تكليف مكتمل"))
+    }
+
+    @Test
+    fun testSchoolFilteringAndEmptyWarningInPlanAssignments() = runTest {
+        setSessionUser(adminUser)
+
+        runBlocking {
+            db.supervisionDao().insertSchool(
+                SchoolEntity("sch_west_1", "مدرسة غرب الأولى", "ابتدائي", "admin_west", "شارع النصر", 31.0, 32.0, true)
+            )
+            db.supervisionDao().insertSchool(
+                SchoolEntity("sch_east_inactive", "مدرسة شرق معطلة", "ابتدائي", "admin_east", "شارع الهرم", 30.0, 31.0, false)
+            )
+        }
+
+        val asgVmEast = PlanAssignmentsViewModel(
+            observePlanAssignmentsUseCase = observePlanAssignmentsUseCase,
+            fetchPlanAssignmentsForPlanUseCase = fetchPlanAssignmentsForPlanUseCase,
+            createPlanAssignmentUseCase = createPlanAssignmentUseCase,
+            updatePlanAssignmentUseCase = updatePlanAssignmentUseCase,
+            getSchoolsUseCase = getSchoolsUseCase,
+            currentUser = adminUser,
+            planId = "plan_east_01",
+            planAdministrationId = "admin_east",
+            planSupervisorId = "supeast1",
+            planMonth = 10,
+            planYear = 2026,
+            planStatus = MonthlyPlanStatus.APPROVED
+        )
+        advanceUntilIdle()
+
+        // Verify active schools for admin_east are only sch_east_1 and sch_east_2 (sch_west_1 excluded, inactive excluded)
+        val schoolsEast = asgVmEast.uiState.value.availableSchools
+        assertEquals(2, schoolsEast.size)
+        assertTrue(schoolsEast.all { it.administrationId == "admin_east" && it.isActive })
+        assertTrue(schoolsEast.any { it.schoolId == "sch_east_1" })
+        assertTrue(schoolsEast.any { it.schoolId == "sch_east_2" })
+        assertFalse(schoolsEast.any { it.schoolId == "sch_west_1" })
+        assertFalse(schoolsEast.any { it.schoolId == "sch_east_inactive" })
+
+        // Test administration with zero schools
+        val asgVmEmpty = PlanAssignmentsViewModel(
+            observePlanAssignmentsUseCase = observePlanAssignmentsUseCase,
+            fetchPlanAssignmentsForPlanUseCase = fetchPlanAssignmentsForPlanUseCase,
+            createPlanAssignmentUseCase = createPlanAssignmentUseCase,
+            updatePlanAssignmentUseCase = updatePlanAssignmentUseCase,
+            getSchoolsUseCase = getSchoolsUseCase,
+            currentUser = adminUser,
+            planId = "plan_empty_01",
+            planAdministrationId = "admin_empty_admin",
+            planSupervisorId = "supeast1",
+            planMonth = 10,
+            planYear = 2026,
+            planStatus = MonthlyPlanStatus.APPROVED
+        )
+        advanceUntilIdle()
+
+        assertTrue(asgVmEmpty.uiState.value.availableSchools.isEmpty())
+    }
+
+    @Test
+    fun testPlanAssignmentsRefreshesSchoolsForPlanAdministrationWhenRoomInitiallyEmpty() = runTest {
+        setSessionUser(adminUser)
+        // Clear pre-seeded local schools to simulate opening Plans tab before Schools tab
+        db.supervisionDao().insertSchool(
+            SchoolEntity("sch_east_1", "مدرسة النور شرق", "ابتدائي", "admin_east", "شارع التحرير", 30.0, 31.0, false)
+        )
+        val localDb = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .setQueryExecutor { it.run() }
+            .setTransactionExecutor { it.run() }
+            .build()
+        try {
+            localDb.userDao().insertUser(
+                UserEntity(
+                    employeeId = adminUser.employeeId,
+                    uid = adminUser.uid,
+                    fullName = adminUser.fullName,
+                    role = adminUser.role.name,
+                    administrationId = adminUser.administrationId,
+                    specialization = null,
+                    phone = adminUser.phone,
+                    internalEmail = adminUser.internalEmail,
+                    isActive = true,
+                    isApproved = true,
+                    createdAt = now
+                )
+            )
+
+            val recordedFilters = mutableListOf<String?>()
+            val schoolGateway = object : SchoolFirestoreGateway {
+                override suspend fun getCallerProfileDocument(employeeId: String) =
+                    fakePlanGateway.getCallerProfileDocument(employeeId)
+
+                override suspend fun listSchools(administrationIdFilter: String?): List<School> {
+                    recordedFilters.add(administrationIdFilter)
+                    val allRemote = listOf(
+                        School("sch_east_remote_1", "مدرسة النور شرق", "SCHOOL", "admin_east", "", 30.0, 31.0, true),
+                        School("sch_west_remote_1", "مدرسة غرب", "SCHOOL", "admin_west", "", 31.0, 32.0, true)
+                    )
+                    return if (administrationIdFilter == null) allRemote else allRemote.filter { it.administrationId == administrationIdFilter }
+                }
+
+                override suspend fun administrationExists(administrationId: String) = true
+                override suspend fun schoolExistsByQuery(schoolId: String, administrationIdFilter: String?) = false
+                override suspend fun getSchoolMetadata(schoolId: String) = RemoteSchoolServerMetadata(false, null, null, false)
+                override suspend fun createSchool(school: School) {}
+                override suspend fun updateSchool(school: School) {}
+            }
+
+            val remoteSchoolSource = SchoolRemoteDataSource(schoolGateway, testAuthSessionProvider)
+            val localUserRepo = UserRepositoryImpl(localDb.userDao(), testAuthSessionProvider, userRemote)
+            val scopedSupervisionRepo = SupervisionRepositoryImpl(
+                supervisionDao = localDb.supervisionDao(),
+                userRepository = localUserRepo,
+                authSessionProvider = testAuthSessionProvider,
+                schoolRemoteDataSource = remoteSchoolSource
+            )
+
+            val asgVm = PlanAssignmentsViewModel(
+                observePlanAssignmentsUseCase = observePlanAssignmentsUseCase,
+                fetchPlanAssignmentsForPlanUseCase = fetchPlanAssignmentsForPlanUseCase,
+                createPlanAssignmentUseCase = createPlanAssignmentUseCase,
+                updatePlanAssignmentUseCase = updatePlanAssignmentUseCase,
+                getSchoolsUseCase = GetSchoolsUseCase(scopedSupervisionRepo),
+                currentUser = adminUser,
+                planId = "plan_east_01",
+                planAdministrationId = " admin_east ",
+                planSupervisorId = "supeast1",
+                planMonth = 10,
+                planYear = 2026,
+                planStatus = MonthlyPlanStatus.APPROVED,
+                refreshSchoolsUseCase = RefreshSchoolsUseCase(scopedSupervisionRepo)
+            )
+            advanceUntilIdle()
+
+            assertTrue(recordedFilters.isNotEmpty())
+            assertTrue(recordedFilters.all { it == "admin_east" })
+            assertEquals(1, asgVm.uiState.value.availableSchools.size)
+            assertEquals("sch_east_remote_1", asgVm.uiState.value.availableSchools.first().schoolId)
+            assertEquals(SchoolsLoadDiagnosticStatus.LOADED_WITH_RESULTS, asgVm.uiState.value.schoolsLoadStatus)
+            assertNull(asgVm.uiState.value.schoolsErrorMessage)
+
+            asgVm.openCreateDialog()
+            assertEquals("sch_east_remote_1", asgVm.uiState.value.createSchoolId)
+        } finally {
+            localDb.close()
+        }
+    }
+
+    @Test
+    fun testPlanAssignmentsDistinguishesNetworkDnsVsPermissionDeniedVsEmptyVsFilteredOut() = runTest {
+        setSessionUser(adminUser)
+        val localDb = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .setQueryExecutor { it.run() }
+            .setTransactionExecutor { it.run() }
+            .build()
+        try {
+            localDb.userDao().insertUser(
+                UserEntity(
+                    employeeId = adminUser.employeeId,
+                    uid = adminUser.uid,
+                    fullName = adminUser.fullName,
+                    role = adminUser.role.name,
+                    administrationId = adminUser.administrationId,
+                    specialization = null,
+                    phone = adminUser.phone,
+                    internalEmail = adminUser.internalEmail,
+                    isActive = true,
+                    isApproved = true,
+                    createdAt = now
+                )
+            )
+
+            var throwOnList: Throwable? = null
+            var remoteSchools: List<School> = emptyList()
+            val schoolGateway = object : SchoolFirestoreGateway {
+                override suspend fun getCallerProfileDocument(employeeId: String) =
+                    fakePlanGateway.getCallerProfileDocument(employeeId)
+
+                override suspend fun listSchools(administrationIdFilter: String?): List<School> {
+                    throwOnList?.let { throw it }
+                    return if (administrationIdFilter == null) remoteSchools
+                    else remoteSchools.filter { it.administrationId == administrationIdFilter }
+                }
+
+                override suspend fun administrationExists(administrationId: String) = true
+                override suspend fun schoolExistsByQuery(schoolId: String, administrationIdFilter: String?) = false
+                override suspend fun getSchoolMetadata(schoolId: String) = RemoteSchoolServerMetadata(false, null, null, false)
+                override suspend fun createSchool(school: School) {}
+                override suspend fun updateSchool(school: School) {}
+            }
+
+            val remoteSchoolSource = SchoolRemoteDataSource(schoolGateway, testAuthSessionProvider)
+            val localUserRepo = UserRepositoryImpl(localDb.userDao(), testAuthSessionProvider, userRemote)
+            val scopedSupervisionRepo = SupervisionRepositoryImpl(
+                supervisionDao = localDb.supervisionDao(),
+                userRepository = localUserRepo,
+                authSessionProvider = testAuthSessionProvider,
+                schoolRemoteDataSource = remoteSchoolSource
+            )
+            val scopedGetSchools = GetSchoolsUseCase(scopedSupervisionRepo)
+            val scopedRefreshSchools = RefreshSchoolsUseCase(scopedSupervisionRepo)
+
+            // 1. Network / DNS error (UNAVAILABLE, e.g., ManagedChannelImpl name resolution failure)
+            throwOnList = FirebaseFirestoreException(
+                "UNAVAILABLE: Unable to resolve host firestore.googleapis.com",
+                FirebaseFirestoreException.Code.UNAVAILABLE
+            )
+            val vmDnsError = PlanAssignmentsViewModel(
+                observePlanAssignmentsUseCase = observePlanAssignmentsUseCase,
+                fetchPlanAssignmentsForPlanUseCase = fetchPlanAssignmentsForPlanUseCase,
+                createPlanAssignmentUseCase = createPlanAssignmentUseCase,
+                updatePlanAssignmentUseCase = updatePlanAssignmentUseCase,
+                getSchoolsUseCase = scopedGetSchools,
+                currentUser = adminUser,
+                planId = "plan_dns",
+                planAdministrationId = "admin_east",
+                planSupervisorId = "supeast1",
+                planMonth = 10,
+                planYear = 2026,
+                planStatus = MonthlyPlanStatus.APPROVED,
+                refreshSchoolsUseCase = scopedRefreshSchools
+            )
+            advanceUntilIdle()
+            assertEquals(SchoolsLoadDiagnosticStatus.NETWORK_OR_DNS_ERROR, vmDnsError.uiState.value.schoolsLoadStatus)
+            assertEquals("UNAVAILABLE", vmDnsError.uiState.value.schoolsErrorCode)
+            assertNotNull(vmDnsError.uiState.value.schoolsErrorMessage)
+
+            // 2. PERMISSION_DENIED error
+            throwOnList = FirebaseFirestoreException(
+                "PERMISSION_DENIED: Missing or insufficient permissions.",
+                FirebaseFirestoreException.Code.PERMISSION_DENIED
+            )
+            vmDnsError.refreshSchools()
+            advanceUntilIdle()
+            assertEquals(SchoolsLoadDiagnosticStatus.PERMISSION_DENIED_ERROR, vmDnsError.uiState.value.schoolsLoadStatus)
+            assertEquals("PERMISSION_DENIED", vmDnsError.uiState.value.schoolsErrorCode)
+            assertNotNull(vmDnsError.uiState.value.schoolsErrorMessage)
+
+            // 3. Query succeeds with 0 schools
+            throwOnList = null
+            remoteSchools = emptyList()
+            vmDnsError.refreshSchools()
+            advanceUntilIdle()
+            assertEquals(SchoolsLoadDiagnosticStatus.EMPTY_FROM_SERVER, vmDnsError.uiState.value.schoolsLoadStatus)
+            assertNull(vmDnsError.uiState.value.schoolsErrorMessage)
+            assertEquals(0, vmDnsError.uiState.value.schoolsRetrievedCount)
+            assertEquals(0, vmDnsError.uiState.value.schoolsFilteredCount)
+
+            // 4. Query succeeds with inactive school(s) filtered out in-app
+            remoteSchools = listOf(
+                School("sch_east_inactive_1", "مدرسة شرق معطلة", "SCHOOL", "admin_east", "", 30.0, 31.0, false)
+            )
+            vmDnsError.refreshSchools()
+            advanceUntilIdle()
+            assertEquals(SchoolsLoadDiagnosticStatus.FILTERED_OUT_IN_APP, vmDnsError.uiState.value.schoolsLoadStatus)
+            assertNull(vmDnsError.uiState.value.schoolsErrorMessage)
+            assertEquals(1, vmDnsError.uiState.value.schoolsRetrievedCount)
+            assertEquals(0, vmDnsError.uiState.value.schoolsFilteredCount)
+            assertTrue(vmDnsError.uiState.value.availableSchools.isEmpty())
+        } finally {
+            localDb.close()
+        }
     }
 }

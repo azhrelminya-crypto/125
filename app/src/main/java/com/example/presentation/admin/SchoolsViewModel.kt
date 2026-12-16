@@ -12,6 +12,7 @@ import com.example.domain.usecase.SaveSchoolUseCase
 import com.example.security.SchoolValidationError
 import com.example.security.SchoolValidationResult
 import com.example.security.SchoolValidator
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -54,6 +55,8 @@ class SchoolsViewModel(
     private val _uiState = MutableStateFlow(SchoolsUiState(selectedAdministrationFilter = initialAdministrationFilter))
     val uiState: StateFlow<SchoolsUiState> = _uiState.asStateFlow()
 
+    private var observeSchoolsJob: Job? = null
+
     init {
         observeAdministrations()
         observeSchools()
@@ -69,8 +72,9 @@ class SchoolsViewModel(
     }
 
     private fun observeSchools() {
-        viewModelScope.launch {
-            val filter = _uiState.value.selectedAdministrationFilter
+        observeSchoolsJob?.cancel()
+        val filter = _uiState.value.selectedAdministrationFilter
+        observeSchoolsJob = viewModelScope.launch {
             getSchoolsUseCase(filter).collect { list ->
                 _uiState.update { it.copy(schools = list) }
             }
@@ -88,11 +92,12 @@ class SchoolsViewModel(
             _uiState.update { it.copy(isRefreshing = true, errorMessage = null) }
             val filter = _uiState.value.selectedAdministrationFilter
             val schoolsResult = refreshSchoolsUseCase(filter)
-            refreshAdministrationsUseCase()
+            val adminsResult = refreshAdministrationsUseCase()
             _uiState.update {
                 it.copy(
                     isRefreshing = false,
                     errorMessage = schoolsResult.exceptionOrNull()?.message
+                        ?: adminsResult.exceptionOrNull()?.message
                 )
             }
         }
@@ -103,7 +108,10 @@ class SchoolsViewModel(
     }
 
     fun openAddDialog(defaultAdminId: String? = null) {
-        val defaultAdmin = defaultAdminId ?: _uiState.value.administrations.firstOrNull()?.administrationId ?: ""
+        val defaultAdmin = defaultAdminId
+            ?: _uiState.value.administrations.firstOrNull { it.isActive }?.administrationId
+            ?: _uiState.value.administrations.firstOrNull()?.administrationId
+            ?: ""
         _uiState.update {
             it.copy(
                 isDialogVisible = true,
@@ -148,45 +156,45 @@ class SchoolsViewModel(
     }
 
     fun closeDialog() {
-        _uiState.update { it.copy(isDialogVisible = false) }
+        _uiState.update { it.copy(isDialogVisible = false, errorMessage = null) }
     }
 
     fun onDialogSchoolIdChange(value: String) {
-        _uiState.update { it.copy(dialogSchoolId = value, schoolIdError = null) }
+        _uiState.update { it.copy(dialogSchoolId = value, schoolIdError = null, errorMessage = null) }
     }
 
     fun onDialogNameChange(value: String) {
-        _uiState.update { it.copy(dialogName = value, nameError = null) }
+        _uiState.update { it.copy(dialogName = value, nameError = null, errorMessage = null) }
     }
 
     fun onDialogTypeChange(value: String) {
-        _uiState.update { it.copy(dialogType = value) }
+        _uiState.update { it.copy(dialogType = value, errorMessage = null) }
     }
 
     fun onDialogAdministrationIdChange(value: String) {
-        _uiState.update { it.copy(dialogAdministrationId = value, administrationIdError = null) }
+        _uiState.update { it.copy(dialogAdministrationId = value, administrationIdError = null, errorMessage = null) }
     }
 
     fun onDialogAddressChange(value: String) {
-        _uiState.update { it.copy(dialogAddress = value) }
+        _uiState.update { it.copy(dialogAddress = value, errorMessage = null) }
     }
 
     fun onDialogLatitudeChange(value: String) {
-        _uiState.update { it.copy(dialogLatitude = value) }
+        _uiState.update { it.copy(dialogLatitude = value, errorMessage = null) }
     }
 
     fun onDialogLongitudeChange(value: String) {
-        _uiState.update { it.copy(dialogLongitude = value) }
+        _uiState.update { it.copy(dialogLongitude = value, errorMessage = null) }
     }
 
     fun onDialogActiveChange(active: Boolean) {
-        _uiState.update { it.copy(dialogIsActive = active) }
+        _uiState.update { it.copy(dialogIsActive = active, errorMessage = null) }
     }
 
     fun saveSchool() {
         val current = _uiState.value
-        val lat = current.dialogLatitude.toDoubleOrNull() ?: 0.0
-        val lng = current.dialogLongitude.toDoubleOrNull() ?: 0.0
+        val lat = if (current.dialogLatitude.isBlank()) 0.0 else current.dialogLatitude.trim().toDoubleOrNull() ?: Double.NaN
+        val lng = if (current.dialogLongitude.isBlank()) 0.0 else current.dialogLongitude.trim().toDoubleOrNull() ?: Double.NaN
 
         val validation = SchoolValidator.validate(
             schoolId = current.dialogSchoolId,

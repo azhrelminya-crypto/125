@@ -1,10 +1,13 @@
 package com.example.presentation.plans
 
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.remote.PlanRemoteNetworkException
 import com.example.data.remote.PlanRemotePermissionException
-import com.example.data.remote.PlanRemoteValidationException
+import com.example.data.remote.SchoolRemoteNetworkException
+import com.example.data.remote.SchoolRemotePermissionException
+import com.example.data.remote.SchoolRemoteServerException
 import com.example.domain.model.MonthlyPlanStatus
 import com.example.domain.model.PlanAssignment
 import com.example.domain.model.PlanAssignmentStatus
@@ -15,8 +18,12 @@ import com.example.domain.usecase.CreatePlanAssignmentUseCase
 import com.example.domain.usecase.FetchPlanAssignmentsForPlanUseCase
 import com.example.domain.usecase.GetSchoolsUseCase
 import com.example.domain.usecase.ObservePlanAssignmentsUseCase
+import com.example.domain.usecase.RefreshSchoolsUseCase
 import com.example.domain.usecase.UpdatePlanAssignmentUseCase
 import com.example.security.PlanValidator
+import com.google.firebase.FirebaseNetworkException
+import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -25,6 +32,17 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import java.util.Calendar
+
+enum class SchoolsLoadDiagnosticStatus {
+    IDLE,
+    LOADING,
+    LOADED_WITH_RESULTS,
+    EMPTY_FROM_SERVER,
+    FILTERED_OUT_IN_APP,
+    NETWORK_OR_DNS_ERROR,
+    PERMISSION_DENIED_ERROR,
+    UNKNOWN_ERROR
+}
 
 data class PlanAssignmentsUiState(
     val currentUser: User,
@@ -36,6 +54,12 @@ data class PlanAssignmentsUiState(
     val planStatus: String,
     val assignments: List<PlanAssignment> = emptyList(),
     val availableSchools: List<School> = emptyList(),
+    val isSchoolsLoading: Boolean = false,
+    val schoolsLoadStatus: SchoolsLoadDiagnosticStatus = SchoolsLoadDiagnosticStatus.IDLE,
+    val schoolsErrorMessage: String? = null,
+    val schoolsErrorCode: String? = null,
+    val schoolsRetrievedCount: Int = 0,
+    val schoolsFilteredCount: Int = 0,
     val isLoading: Boolean = false,
     val isRefreshing: Boolean = false,
     val searchQuery: String = "",
@@ -73,14 +97,17 @@ class PlanAssignmentsViewModel(
     val planSupervisorId: String,
     val planMonth: Int,
     val planYear: Int,
-    val planStatus: String
+    val planStatus: String,
+    private val refreshSchoolsUseCase: RefreshSchoolsUseCase? = null
 ) : ViewModel() {
+
+    private val targetAdministrationId: String = planAdministrationId.trim()
 
     private val _uiState = MutableStateFlow(
         PlanAssignmentsUiState(
             currentUser = currentUser,
             planId = planId,
-            planAdministrationId = planAdministrationId,
+            planAdministrationId = targetAdministrationId,
             planSupervisorId = planSupervisorId,
             planMonth = planMonth,
             planYear = planYear,
@@ -92,6 +119,8 @@ class PlanAssignmentsViewModel(
     private var observeAssignmentsJob: Job? = null
     private var observeSchoolsJob: Job? = null
     private var refreshJob: Job? = null
+    private var refreshSchoolsJob: Job? = null
+    private var hasCompletedRemoteSchoolsRefresh: Boolean = refreshSchoolsUseCase == null
     private val actionMutex = Mutex()
 
     init {
@@ -102,9 +131,188 @@ class PlanAssignmentsViewModel(
 
     private fun observeSchools() {
         observeSchoolsJob?.cancel()
+        if (!PlanValidator.isValidNonAllAdministrationId(targetAdministrationId)) {
+            Log.e(
+                TAG,
+                "Invalid plan administrationId for schools query: planId=$planId, administrationId=$targetAdministrationId"
+            )
+            _uiState.update {
+                it.copy(
+                    availableSchools = emptyList(),
+                    isSchoolsLoading = false,
+                    schoolsLoadStatus = SchoolsLoadDiagnosticStatus.UNKNOWN_ERROR,
+                    schoolsErrorMessage = "معرّف الإدارة المرتبط بالخطة غير صالح ($targetAdministrationId).",
+                    schoolsErrorCode = "INVALID_ADMINISTRATION_ID",
+                    schoolsRetrievedCount = 0,
+                    schoolsFilteredCount = 0
+                )
+            }
+            return
+        }
+
+        Log.i(TAG, "Starting schools observation: planId=$planId, administrationId=$targetAdministrationId")
         observeSchoolsJob = viewModelScope.launch {
-            getSchoolsUseCase(planAdministrationId).collect { list ->
-                _uiState.update { it.copy(availableSchools = list.filter { s -> s.isActive }) }
+            getSchoolsUseCase(targetAdministrationId).collect { list ->
+                val retrievedCount = list.size
+                val adminMatched = list.filter { it.administrationId.trim() == targetAdministrationId }
+                val adminMismatchCount = retrievedCount - adminMatched.size
+                val activeFiltered = adminMatched.filter { it.isActive }
+                val inactiveCount = adminMatched.size - activeFiltered.size
+
+                Log.i(
+                    TAG,
+                    "Schools observed & filtered: planId=$planId, administrationId=$targetAdministrationId, retrievedCount=$retrievedCount, adminMatchedCount=${adminMatched.size}, activeFilteredCount=${activeFiltered.size}, inactiveExcluded=$inactiveCount, adminMismatchExcluded=$adminMismatchCount"
+                )
+
+                _uiState.update { current ->
+                    val resolvedStatus = when {
+                        activeFiltered.isNotEmpty() -> SchoolsLoadDiagnosticStatus.LOADED_WITH_RESULTS
+                        current.isSchoolsLoading -> SchoolsLoadDiagnosticStatus.LOADING
+                        current.schoolsErrorMessage != null -> current.schoolsLoadStatus
+                        retrievedCount > 0 -> SchoolsLoadDiagnosticStatus.FILTERED_OUT_IN_APP
+                        hasCompletedRemoteSchoolsRefresh -> SchoolsLoadDiagnosticStatus.EMPTY_FROM_SERVER
+                        else -> current.schoolsLoadStatus
+                    }
+                    val updatedCreateSchoolId = if (
+                        current.isCreateDialogVisible &&
+                        current.createSchoolId.isBlank() &&
+                        activeFiltered.isNotEmpty()
+                    ) {
+                        activeFiltered.first().schoolId
+                    } else {
+                        current.createSchoolId
+                    }
+                    current.copy(
+                        availableSchools = activeFiltered,
+                        schoolsRetrievedCount = retrievedCount,
+                        schoolsFilteredCount = activeFiltered.size,
+                        schoolsLoadStatus = resolvedStatus,
+                        createSchoolId = updatedCreateSchoolId
+                    )
+                }
+            }
+        }
+    }
+
+    fun refreshSchools() {
+        if (!PlanValidator.isValidNonAllAdministrationId(targetAdministrationId)) return
+        val refresher = refreshSchoolsUseCase ?: return
+
+        refreshSchoolsJob?.cancel()
+        val activeJob = viewModelScope.launch {
+            Log.i(
+                TAG,
+                "Starting remote schools load: planId=$planId, administrationId=$targetAdministrationId"
+            )
+            _uiState.update {
+                it.copy(
+                    isSchoolsLoading = true,
+                    schoolsLoadStatus = SchoolsLoadDiagnosticStatus.LOADING,
+                    schoolsErrorMessage = null,
+                    schoolsErrorCode = null
+                )
+            }
+
+            val result = try {
+                refresher(targetAdministrationId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+
+            if (coroutineContext[Job]?.isActive != true) return@launch
+
+            if (result.isSuccess) {
+                hasCompletedRemoteSchoolsRefresh = true
+                _uiState.update { current ->
+                    val status = when {
+                        current.availableSchools.isNotEmpty() -> SchoolsLoadDiagnosticStatus.LOADED_WITH_RESULTS
+                        current.schoolsRetrievedCount > 0 -> SchoolsLoadDiagnosticStatus.FILTERED_OUT_IN_APP
+                        else -> SchoolsLoadDiagnosticStatus.EMPTY_FROM_SERVER
+                    }
+                    Log.i(
+                        TAG,
+                        "Remote schools load completed: planId=$planId, administrationId=$targetAdministrationId, retrievedCount=${current.schoolsRetrievedCount}, filteredCount=${current.availableSchools.size}, status=$status"
+                    )
+                    current.copy(
+                        isSchoolsLoading = false,
+                        schoolsLoadStatus = status,
+                        schoolsErrorMessage = null,
+                        schoolsErrorCode = null
+                    )
+                }
+            } else {
+                val ex = result.exceptionOrNull()
+                val (status, message, code) = classifySchoolLoadError(ex, targetAdministrationId)
+                Log.e(
+                    TAG,
+                    "Remote schools load failed: planId=$planId, administrationId=$targetAdministrationId, errorType=${ex?.javaClass?.simpleName}, firebaseCode=$code, status=$status"
+                )
+                _uiState.update { current ->
+                    current.copy(
+                        isSchoolsLoading = false,
+                        schoolsLoadStatus = status,
+                        schoolsErrorMessage = message,
+                        schoolsErrorCode = code
+                    )
+                }
+            }
+        }
+        refreshSchoolsJob = activeJob
+    }
+
+    private fun classifySchoolLoadError(
+        exception: Throwable?,
+        administrationId: String
+    ): Triple<SchoolsLoadDiagnosticStatus, String, String> {
+        if (exception == null) {
+            return Triple(
+                SchoolsLoadDiagnosticStatus.UNKNOWN_ERROR,
+                "تعذر تحميل مدارس الإدارة ($administrationId) بسبب خطأ غير معروف.",
+                "UNKNOWN"
+            )
+        }
+        val causes = generateSequence(exception) { it.cause }.toList()
+        val firestoreEx = causes.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
+        val networkEx = causes.filterIsInstance<FirebaseNetworkException>().firstOrNull()
+        val remoteNetworkEx = causes.filterIsInstance<SchoolRemoteNetworkException>().firstOrNull()
+        val remotePermissionEx = causes.filterIsInstance<SchoolRemotePermissionException>().firstOrNull()
+        val remoteServerEx = causes.filterIsInstance<SchoolRemoteServerException>().firstOrNull()
+
+        val firebaseCode = firestoreEx?.code?.name
+            ?: remoteNetworkEx?.firebaseCode
+            ?: remotePermissionEx?.firebaseCode
+            ?: remoteServerEx?.firebaseCode
+            ?: if (networkEx != null) "FIREBASE_NETWORK_EXCEPTION" else exception.javaClass.simpleName
+
+        return when {
+            remoteNetworkEx != null ||
+                networkEx != null ||
+                firestoreEx?.code == FirebaseFirestoreException.Code.UNAVAILABLE ||
+                firestoreEx?.code == FirebaseFirestoreException.Code.DEADLINE_EXCEEDED -> {
+                Triple(
+                    SchoolsLoadDiagnosticStatus.NETWORK_OR_DNS_ERROR,
+                    "فشل الاتصال بالخادم أو تعذر حل اسم النطاق (DNS) أثناء تحميل مدارس الإدارة ($administrationId).",
+                    firebaseCode
+                )
+            }
+            remotePermissionEx != null ||
+                exception is SecurityException ||
+                firestoreEx?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED ||
+                firestoreEx?.code == FirebaseFirestoreException.Code.UNAUTHENTICATED -> {
+                Triple(
+                    SchoolsLoadDiagnosticStatus.PERMISSION_DENIED_ERROR,
+                    "تم رفض الوصول لقائمة مدارس الإدارة ($administrationId) بسبب الصلاحيات أو حالة الجلسة.",
+                    firebaseCode
+                )
+            }
+            else -> {
+                Triple(
+                    SchoolsLoadDiagnosticStatus.UNKNOWN_ERROR,
+                    exception.message ?: "حدث خطأ غير متوقع أثناء تحميل مدارس الإدارة ($administrationId).",
+                    firebaseCode
+                )
             }
         }
     }
@@ -119,6 +327,7 @@ class PlanAssignmentsViewModel(
     }
 
     fun refresh() {
+        refreshSchools()
         refreshJob?.cancel()
         val activeJob = viewModelScope.launch {
             _uiState.update { it.copy(isRefreshing = true, errorMessage = null) }
@@ -177,6 +386,10 @@ class PlanAssignmentsViewModel(
                 createStatus = PlanAssignmentStatus.UPCOMING,
                 createFormError = null
             )
+        }
+
+        if (_uiState.value.availableSchools.isEmpty() || _uiState.value.schoolsErrorMessage != null) {
+            refreshSchools()
         }
     }
 
@@ -303,6 +516,10 @@ class PlanAssignmentsViewModel(
                 editFormError = null
             )
         }
+
+        if (_uiState.value.availableSchools.isEmpty() || _uiState.value.schoolsErrorMessage != null) {
+            refreshSchools()
+        }
     }
 
     fun closeEditDialog() {
@@ -410,5 +627,9 @@ class PlanAssignmentsViewModel(
 
     fun clearMessages() {
         _uiState.update { it.copy(errorMessage = null, successMessage = null) }
+    }
+
+    private companion object {
+        private const val TAG = "PlanAssignmentsVM"
     }
 }

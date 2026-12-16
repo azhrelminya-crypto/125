@@ -36,7 +36,18 @@ fun UsersTabContent(
     onDismissDetail: () -> Unit,
     onClearError: () -> Unit,
     onSpecializationFilterChange: (String?) -> Unit = {},
-    onStatusFilterChange: (UserStatusFilter) -> Unit = {}
+    onStatusFilterChange: (UserStatusFilter) -> Unit = {},
+    canCreateSupervisor: Boolean = false,
+    onDismissAddDialog: () -> Unit = {},
+    onFormEmployeeIdChange: (String) -> Unit = {},
+    onFormFullNameChange: (String) -> Unit = {},
+    onFormAdministrationChange: (String) -> Unit = {},
+    onFormSpecializationChange: (String) -> Unit = {},
+    onFormPhoneChange: (String) -> Unit = {},
+    onFormPasswordChange: (String) -> Unit = {},
+    onToggleFormPasswordVisibility: () -> Unit = {},
+    onSubmitCreateSupervisor: () -> Unit = {},
+    onClearSuccess: () -> Unit = {}
 ) {
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
         if (uiState.isAccessDenied) {
@@ -466,6 +477,33 @@ fun UsersTabContent(
                 Spacer(modifier = Modifier.height(8.dp))
             }
 
+            if (uiState.successMessage != null) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("users_success_banner")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = uiState.successMessage,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(onClick = onClearSuccess) {
+                            Icon(Icons.Default.Close, contentDescription = "إغلاق التنبيه")
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+            }
+
             if (uiState.errorMessage != null && !uiState.isOfflineCachedNotice) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
@@ -585,6 +623,24 @@ fun UsersTabContent(
                 user = detailUser,
                 administrationDisplay = adminLabel,
                 onDismiss = onDismissDetail
+            )
+        }
+
+        if (canCreateSupervisor &&
+            currentUser?.role == UserRole.GENERAL_ADMIN &&
+            uiState.isAddDialogVisible
+        ) {
+            UserFormDialog(
+                uiState = uiState,
+                onDismiss = onDismissAddDialog,
+                onEmployeeIdChange = onFormEmployeeIdChange,
+                onFullNameChange = onFormFullNameChange,
+                onAdministrationChange = onFormAdministrationChange,
+                onSpecializationChange = onFormSpecializationChange,
+                onPhoneChange = onFormPhoneChange,
+                onPasswordChange = onFormPasswordChange,
+                onTogglePasswordVisibility = onToggleFormPasswordVisibility,
+                onSubmit = onSubmitCreateSupervisor
             )
         }
     }

@@ -180,6 +180,7 @@ interface UserRepository {
     )
     fun getUsers(roleFilter: UserRole? = null, administrationFilter: String? = null): Flow<List<User>>
     suspend fun refreshUsers(): Result<Unit>
+    suspend fun createSupervisor(request: com.example.security.CreateSupervisorRequest): Result<User>
 }
 
 interface SupervisionRepository {

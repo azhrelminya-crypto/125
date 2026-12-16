@@ -312,7 +312,7 @@ fun CreateMonthlyPlanDialog(
                             trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = adminDropdownExpanded) },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .menuAnchor()
+                                .menuAnchor(MenuAnchorType.PrimaryNotEditable, enabled = true)
                                 .testTag("create_plan_admin_dropdown")
                         )
                         ExposedDropdownMenu(
@@ -359,7 +359,7 @@ fun CreateMonthlyPlanDialog(
                         trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = supDropdownExpanded) },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .menuAnchor()
+                            .menuAnchor(MenuAnchorType.PrimaryNotEditable, enabled = true)
                             .testTag("create_plan_supervisor_dropdown")
                     )
                     ExposedDropdownMenu(
@@ -392,7 +392,7 @@ fun CreateMonthlyPlanDialog(
                         trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = statusDropdownExpanded) },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .menuAnchor()
+                            .menuAnchor(MenuAnchorType.PrimaryNotEditable, enabled = true)
                             .testTag("create_plan_status_dropdown")
                     )
                     ExposedDropdownMenu(
@@ -511,7 +511,7 @@ fun EditMonthlyPlanDialog(
                         trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = supDropdownExpanded) },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .menuAnchor()
+                            .menuAnchor(MenuAnchorType.PrimaryNotEditable, enabled = true)
                             .testTag("edit_plan_supervisor_dropdown")
                     )
                     ExposedDropdownMenu(

@@ -2,15 +2,22 @@ package com.example.presentation.admin
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.remote.SupervisorCreationDuplicateException
 import com.example.data.remote.UserDirectoryNetworkException
 import com.example.data.remote.UserDirectoryPermissionException
 import com.example.domain.model.Administration
 import com.example.domain.model.User
 import com.example.domain.model.UserRole
+import com.example.domain.usecase.CreateSupervisorUseCase
 import com.example.domain.usecase.GetAdministrationsUseCase
 import com.example.domain.usecase.GetUsersUseCase
 import com.example.domain.usecase.RefreshAdministrationsUseCase
 import com.example.domain.usecase.RefreshUsersUseCase
+import com.example.security.CreateSupervisorRequest
+import com.example.security.EmployeeIdAuthMapper
+import com.example.security.UserCreationFieldError
+import com.example.security.UserCreationValidationResult
+import com.example.security.UserCreationValidator
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -40,9 +47,29 @@ data class UsersUiState(
     val selectedStatusFilter: UserStatusFilter = UserStatusFilter.ALL,
     val selectedUserForDetail: User? = null,
     val errorMessage: String? = null,
+    val successMessage: String? = null,
     val isOfflineCachedNotice: Boolean = false,
-    val currentUser: User? = null
-)
+    val currentUser: User? = null,
+    val isAddDialogVisible: Boolean = false,
+    val isCreatingSupervisor: Boolean = false,
+    val formEmployeeId: String = "",
+    val formFullName: String = "",
+    val formAdministrationId: String = "",
+    val formSpecialization: String = "",
+    val formPhone: String = "",
+    val formInitialPassword: String = "",
+    val isFormPasswordVisible: Boolean = false,
+    val formEmployeeIdError: String? = null,
+    val formFullNameError: String? = null,
+    val formAdministrationIdError: String? = null,
+    val formSpecializationError: String? = null,
+    val formPhoneError: String? = null,
+    val formPasswordError: String? = null,
+    val formSubmissionError: String? = null
+) {
+    override fun toString(): String =
+        "UsersUiState(users=${users.size}, administrations=${administrations.size}, isLoading=$isLoading, isRefreshing=$isRefreshing, isAccessDenied=$isAccessDenied, isAddDialogVisible=$isAddDialogVisible, isCreatingSupervisor=$isCreatingSupervisor, formInitialPassword=[REDACTED])"
+}
 
 class UsersViewModel(
     private val getUsersUseCase: GetUsersUseCase,
@@ -50,7 +77,8 @@ class UsersViewModel(
     private val getAdministrationsUseCase: GetAdministrationsUseCase,
     private val refreshAdministrationsUseCase: RefreshAdministrationsUseCase,
     private val currentUser: User,
-    private val initialAdministrationFilter: String? = null
+    private val initialAdministrationFilter: String? = null,
+    private val createSupervisorUseCase: CreateSupervisorUseCase? = null
 ) : ViewModel() {
 
     private val lockedAdminFilter: String? =
@@ -98,6 +126,12 @@ class UsersViewModel(
         return user.isActive &&
             user.isApproved &&
             user.role != UserRole.SUPERVISOR
+    }
+
+    private fun canCreateSupervisor(): Boolean {
+        return currentUser.role == UserRole.GENERAL_ADMIN &&
+            isCallerEligible(currentUser) &&
+            !_uiState.value.isAccessDenied
     }
 
     private fun observeAdministrations() {
@@ -195,6 +229,234 @@ class UsersViewModel(
         _uiState.update { it.copy(selectedUserForDetail = user) }
     }
 
+    fun openAddSupervisorDialog() {
+        if (!canCreateSupervisor()) return
+        val defaultAdminId = _uiState.value.administrations
+            .firstOrNull { it.isActive }
+            ?.administrationId
+            .orEmpty()
+        _uiState.update {
+            it.copy(
+                isAddDialogVisible = true,
+                isCreatingSupervisor = false,
+                formEmployeeId = "",
+                formFullName = "",
+                formAdministrationId = defaultAdminId,
+                formSpecialization = "",
+                formPhone = "",
+                formInitialPassword = "",
+                isFormPasswordVisible = false,
+                formEmployeeIdError = null,
+                formFullNameError = null,
+                formAdministrationIdError = null,
+                formSpecializationError = null,
+                formPhoneError = null,
+                formPasswordError = null,
+                formSubmissionError = null,
+                successMessage = null
+            )
+        }
+    }
+
+    fun closeAddSupervisorDialog() {
+        if (_uiState.value.isCreatingSupervisor) return
+        _uiState.update {
+            it.copy(
+                isAddDialogVisible = false,
+                formInitialPassword = "",
+                isFormPasswordVisible = false,
+                formEmployeeIdError = null,
+                formFullNameError = null,
+                formAdministrationIdError = null,
+                formSpecializationError = null,
+                formPhoneError = null,
+                formPasswordError = null,
+                formSubmissionError = null
+            )
+        }
+    }
+
+    fun onFormEmployeeIdChange(value: String) {
+        _uiState.update {
+            it.copy(
+                formEmployeeId = value,
+                formEmployeeIdError = null,
+                formSubmissionError = null
+            )
+        }
+    }
+
+    fun onFormFullNameChange(value: String) {
+        _uiState.update {
+            it.copy(
+                formFullName = value,
+                formFullNameError = null,
+                formSubmissionError = null
+            )
+        }
+    }
+
+    fun onFormAdministrationChange(administrationId: String) {
+        _uiState.update {
+            it.copy(
+                formAdministrationId = administrationId,
+                formAdministrationIdError = null,
+                formSubmissionError = null
+            )
+        }
+    }
+
+    fun onFormSpecializationChange(value: String) {
+        _uiState.update {
+            it.copy(
+                formSpecialization = value,
+                formSpecializationError = null,
+                formSubmissionError = null
+            )
+        }
+    }
+
+    fun onFormPhoneChange(value: String) {
+        _uiState.update {
+            it.copy(
+                formPhone = value,
+                formPhoneError = null,
+                formSubmissionError = null
+            )
+        }
+    }
+
+    fun onFormPasswordChange(value: String) {
+        _uiState.update {
+            it.copy(
+                formInitialPassword = value,
+                formPasswordError = null,
+                formSubmissionError = null
+            )
+        }
+    }
+
+    fun onToggleFormPasswordVisibility() {
+        _uiState.update { it.copy(isFormPasswordVisible = !it.isFormPasswordVisible) }
+    }
+
+    fun submitCreateSupervisor() {
+        if (!canCreateSupervisor()) {
+            _uiState.update {
+                it.copy(formSubmissionError = "فقط المدير العام يملك صلاحية إضافة موجه جديد.")
+            }
+            return
+        }
+
+        val current = _uiState.value
+        if (current.isCreatingSupervisor) return
+
+        val useCase = createSupervisorUseCase
+        if (useCase == null) {
+            _uiState.update {
+                it.copy(formSubmissionError = "خدمة إنشاء الموجهين غير متاحة حاليًا.")
+            }
+            return
+        }
+
+        val request = CreateSupervisorRequest(
+            employeeId = current.formEmployeeId,
+            fullName = current.formFullName,
+            administrationId = current.formAdministrationId,
+            specialization = current.formSpecialization,
+            phone = current.formPhone,
+            initialPassword = current.formInitialPassword
+        )
+
+        val activeAdminIds = current.administrations
+            .filter { it.isActive }
+            .map { it.administrationId }
+            .toSet()
+
+        val validation = UserCreationValidator.validate(
+            request = request,
+            validActiveAdministrationIds = if (current.administrations.isNotEmpty()) activeAdminIds else null
+        )
+
+        if (validation is UserCreationValidationResult.Invalid) {
+            _uiState.update {
+                it.copy(
+                    formEmployeeIdError = validation.fieldErrors[UserCreationFieldError.INVALID_EMPLOYEE_ID],
+                    formFullNameError = validation.fieldErrors[UserCreationFieldError.INVALID_FULL_NAME],
+                    formAdministrationIdError = validation.fieldErrors[UserCreationFieldError.INVALID_ADMINISTRATION_ID],
+                    formSpecializationError = validation.fieldErrors[UserCreationFieldError.INVALID_SPECIALIZATION],
+                    formPhoneError = validation.fieldErrors[UserCreationFieldError.INVALID_PHONE],
+                    formPasswordError = validation.fieldErrors[UserCreationFieldError.INVALID_PASSWORD],
+                    formSubmissionError = validation.message
+                )
+            }
+            return
+        }
+
+        val validated = (validation as UserCreationValidationResult.Valid).input
+        val duplicateInLoadedUsers = current.users.any {
+            EmployeeIdAuthMapper.normalize(it.employeeId) == validated.employeeId
+        }
+        if (duplicateInLoadedUsers) {
+            val dupMsg = "الرقم الوظيفي مسجل مسبقًا في النظام؛ لا يمكن تكراره."
+            _uiState.update {
+                it.copy(
+                    formEmployeeIdError = dupMsg,
+                    formSubmissionError = dupMsg
+                )
+            }
+            return
+        }
+
+        _uiState.update {
+            it.copy(
+                isCreatingSupervisor = true,
+                formEmployeeIdError = null,
+                formFullNameError = null,
+                formAdministrationIdError = null,
+                formSpecializationError = null,
+                formPhoneError = null,
+                formPasswordError = null,
+                formSubmissionError = null,
+                successMessage = null
+            )
+        }
+
+        viewModelScope.launch {
+            val result = useCase(request)
+            if (result.isSuccess) {
+                val created = result.getOrThrow()
+                _uiState.update {
+                    it.copy(
+                        isCreatingSupervisor = false,
+                        isAddDialogVisible = false,
+                        formEmployeeId = "",
+                        formFullName = "",
+                        formAdministrationId = "",
+                        formSpecialization = "",
+                        formPhone = "",
+                        formInitialPassword = "",
+                        isFormPasswordVisible = false,
+                        formSubmissionError = null,
+                        errorMessage = null,
+                        successMessage = "تم إنشاء حساب الموجه (${created.fullName}) بنجاح وهو بانتظار الاعتماد الإداري."
+                    )
+                }
+                refresh()
+            } else {
+                val error = result.exceptionOrNull()
+                val msg = error?.message ?: "تعذر إنشاء حساب الموجه حاليًا."
+                _uiState.update {
+                    it.copy(
+                        isCreatingSupervisor = false,
+                        formEmployeeIdError = if (error is SupervisorCreationDuplicateException) msg else null,
+                        formSubmissionError = msg
+                    )
+                }
+            }
+        }
+    }
+
     fun refresh() {
         if (!isCallerEligible(currentUser)) {
             _uiState.update {
@@ -249,6 +511,8 @@ class UsersViewModel(
                                 selectedSpecializationFilter = null,
                                 selectedStatusFilter = UserStatusFilter.ALL,
                                 selectedUserForDetail = null,
+                                isAddDialogVisible = false,
+                                formInitialPassword = "",
                                 isOfflineCachedNotice = false,
                                 errorMessage = error.message ?: "ليس لديك صلاحية للوصول إلى دليل المستخدمين."
                             )
@@ -283,5 +547,9 @@ class UsersViewModel(
 
     fun clearError() {
         _uiState.update { it.copy(errorMessage = null) }
+    }
+
+    fun clearSuccessMessage() {
+        _uiState.update { it.copy(successMessage = null) }
     }
 }

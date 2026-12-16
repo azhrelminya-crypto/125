@@ -51,7 +51,8 @@ fun MonthlyPlansTabContent(
                                 planSupervisorId = activePlan.supervisorId,
                                 planMonth = activePlan.month,
                                 planYear = activePlan.year,
-                                planStatus = activePlan.status
+                                planStatus = activePlan.status,
+                                refreshSchoolsUseCase = appContainer.refreshSchoolsUseCase
                             )
                         }
                     }
@@ -62,6 +63,7 @@ fun MonthlyPlansTabContent(
                     uiState = asgUiState,
                     onBackClick = viewModel::navigateBackToPlansList,
                     onRefresh = assignmentsViewModel::refresh,
+                    onRetryLoadSchools = assignmentsViewModel::refreshSchools,
                     onSearchQueryChange = assignmentsViewModel::onSearchQueryChange,
                     onStatusFilterChange = assignmentsViewModel::setStatusFilter,
                     onAssignmentClick = assignmentsViewModel::selectAssignmentForDetail,
@@ -256,7 +258,7 @@ fun MonthlyPlansListView(
                         trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = adminFilterExpanded) },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .menuAnchor()
+                            .menuAnchor(MenuAnchorType.PrimaryNotEditable, enabled = true)
                             .testTag("plan_admin_filter_dropdown")
                     )
                     ExposedDropdownMenu(
@@ -301,7 +303,7 @@ fun MonthlyPlansListView(
                         trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = monthExpanded) },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .menuAnchor()
+                            .menuAnchor(MenuAnchorType.PrimaryNotEditable, enabled = true)
                             .testTag("plan_month_filter_dropdown")
                     )
                     ExposedDropdownMenu(
@@ -342,7 +344,7 @@ fun MonthlyPlansListView(
                         trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = yearExpanded) },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .menuAnchor()
+                            .menuAnchor(MenuAnchorType.PrimaryNotEditable, enabled = true)
                             .testTag("plan_year_filter_dropdown")
                     )
                     ExposedDropdownMenu(

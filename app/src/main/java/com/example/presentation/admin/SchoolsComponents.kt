@@ -88,7 +88,7 @@ fun SchoolsTabContent(
                     trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .menuAnchor()
+                        .menuAnchor(MenuAnchorType.PrimaryNotEditable, enabled = true)
                         .testTag("school_admin_filter_dropdown")
                 )
                 ExposedDropdownMenu(
@@ -205,6 +205,7 @@ fun SchoolsTabContent(
     if (uiState.isDialogVisible) {
         SchoolDialog(
             uiState = uiState,
+            canSelectAdministration = canSelectAdministration,
             onDismiss = onDismissDialog,
             onSchoolIdChange = onSchoolIdChange,
             onNameChange = onNameChange,
@@ -314,6 +315,7 @@ fun SchoolCard(
 @Composable
 fun SchoolDialog(
     uiState: SchoolsUiState,
+    canSelectAdministration: Boolean = true,
     onDismiss: () -> Unit,
     onSchoolIdChange: (String) -> Unit,
     onNameChange: (String) -> Unit,
@@ -325,6 +327,7 @@ fun SchoolDialog(
     onActiveChange: (Boolean) -> Unit,
     onSave: () -> Unit
 ) {
+    val canChangeAdministration = canSelectAdministration && !uiState.isEditing
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (uiState.isEditing) "تعديل بيانات المدرسة" else "إضافة مدرسة أو معهد جديد") },
@@ -335,6 +338,21 @@ fun SchoolDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                if (uiState.errorMessage != null) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("dialog_school_error_banner")
+                    ) {
+                        Text(
+                            text = uiState.errorMessage,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
                 OutlinedTextField(
                     value = uiState.dialogSchoolId,
                     onValueChange = onSchoolIdChange,
@@ -391,40 +409,56 @@ fun SchoolDialog(
                     }
                 }
 
-                // Administration dropdown
+                // Administration dropdown (immutable after creation and locked to manager's administration)
                 var adminExpanded by remember { mutableStateOf(false) }
                 val selectedAdminName = uiState.administrations.find { it.administrationId == uiState.dialogAdministrationId }?.name
                     ?: uiState.dialogAdministrationId
 
                 ExposedDropdownMenuBox(
-                    expanded = adminExpanded,
-                    onExpandedChange = { adminExpanded = !adminExpanded },
+                    expanded = adminExpanded && canChangeAdministration,
+                    onExpandedChange = {
+                        if (canChangeAdministration) {
+                            adminExpanded = !adminExpanded
+                        }
+                    },
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     OutlinedTextField(
                         value = if (uiState.dialogAdministrationId.isBlank()) "اختر الإدارة التعليمية" else "$selectedAdminName (${uiState.dialogAdministrationId})",
                         onValueChange = {},
                         readOnly = true,
-                        label = { Text("الإدارة التعليمية التابعة لها") },
-                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = adminExpanded) },
+                        enabled = canChangeAdministration,
+                        label = {
+                            Text(
+                                if (uiState.isEditing) "الإدارة التعليمية التابعة لها (ثابتة بعد الإنشاء)"
+                                else "الإدارة التعليمية التابعة لها"
+                            )
+                        },
+                        trailingIcon = {
+                            if (canChangeAdministration) {
+                                ExposedDropdownMenuDefaults.TrailingIcon(expanded = adminExpanded)
+                            }
+                        },
                         isError = uiState.administrationIdError != null,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .menuAnchor()
+                            .menuAnchor(MenuAnchorType.PrimaryNotEditable, enabled = canChangeAdministration)
                             .testTag("dialog_school_admin_dropdown")
                     )
-                    ExposedDropdownMenu(
-                        expanded = adminExpanded,
-                        onDismissRequest = { adminExpanded = false }
-                    ) {
-                        uiState.administrations.forEach { admin ->
-                            DropdownMenuItem(
-                                text = { Text("${admin.name} (${admin.administrationId})") },
-                                onClick = {
-                                    onAdministrationIdChange(admin.administrationId)
-                                    adminExpanded = false
-                                }
-                            )
+                    if (canChangeAdministration) {
+                        ExposedDropdownMenu(
+                            expanded = adminExpanded && canChangeAdministration,
+                            onDismissRequest = { adminExpanded = false }
+                        ) {
+                            uiState.administrations.forEach { admin ->
+                                DropdownMenuItem(
+                                    text = { Text("${admin.name} (${admin.administrationId})") },
+                                    onClick = {
+                                        onAdministrationIdChange(admin.administrationId)
+                                        adminExpanded = false
+                                    }
+                                )
+                            }
                         }
                     }
                 }

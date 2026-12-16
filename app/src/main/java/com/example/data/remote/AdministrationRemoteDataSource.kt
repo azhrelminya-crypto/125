@@ -12,9 +12,15 @@ import java.util.Date
 class AdministrationRemoteDataSource(
     private val firestore: FirebaseFirestore
 ) {
-    suspend fun fetchAdministrations(): Result<List<Administration>> {
+    suspend fun fetchAdministrations(administrationIdFilter: String? = null): Result<List<Administration>> {
         return try {
-            val snapshot = firestore.collection("administrations")
+            val cleanFilter = administrationIdFilter?.trim()?.takeIf { it.isNotEmpty() && it != "ALL" }
+            val query = if (cleanFilter != null) {
+                firestore.collection("administrations").whereEqualTo("administrationId", cleanFilter)
+            } else {
+                firestore.collection("administrations")
+            }
+            val snapshot = query
                 .get(Source.SERVER)
                 .await()
 

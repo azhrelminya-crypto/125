@@ -59,6 +59,7 @@ fun AdminManagerScreen(
     )
 
     val schoolsViewModel: SchoolsViewModel = viewModel(
+        key = "schools_${currentUser.uid}_${currentUser.role.name}_${currentUser.administrationId}",
         factory = viewModelFactory {
             initializer {
                 SchoolsViewModel(

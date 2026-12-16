@@ -1,16 +1,21 @@
 package com.example.data.remote
 
+import android.content.Context
 import com.example.domain.model.User
 import com.example.domain.model.UserRole
 import com.example.security.EmployeeIdAuthMapper
 import com.example.security.RemoteUserSnapshotData
+import com.example.security.ValidatedSupervisorInput
 import com.google.firebase.FirebaseNetworkException
 import com.google.firebase.Timestamp
+import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.Source
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 class UserDirectoryPermissionException(message: String) : SecurityException(message)
@@ -43,15 +48,28 @@ internal interface UserDirectoryRemoteSource {
     ): Result<List<User>>
 }
 
+internal interface SupervisorCreationRemoteSource {
+    suspend fun createSupervisor(
+        requesterRole: UserRole,
+        input: ValidatedSupervisorInput
+    ): Result<User>
+}
+
 internal interface UserDirectoryFirestoreGateway {
     suspend fun getCallerProfileDocument(employeeId: String): RemoteUserSnapshotData
     suspend fun listAllUserDocuments(): List<RawUserDocument>
     suspend fun listUserDocumentsByAdministration(administrationId: String): List<RawUserDocument>
 }
 
+internal interface SupervisorProvisioningFirestoreGateway {
+    suspend fun userDocumentExists(employeeId: String): Boolean
+    suspend fun isAdministrationActive(administrationId: String): Boolean?
+    suspend fun createSupervisorDocument(input: ValidatedSupervisorInput, uid: String): User
+}
+
 private class FirebaseUserDirectoryFirestoreGateway(
     private val firestore: FirebaseFirestore
-) : UserDirectoryFirestoreGateway {
+) : UserDirectoryFirestoreGateway, SupervisorProvisioningFirestoreGateway {
 
     override suspend fun getCallerProfileDocument(employeeId: String): RemoteUserSnapshotData {
         val snapshot = firestore.collection("users")
@@ -95,6 +113,66 @@ private class FirebaseUserDirectoryFirestoreGateway(
         }
     }
 
+    override suspend fun userDocumentExists(employeeId: String): Boolean {
+        val snapshot = firestore.collection("users")
+            .document(employeeId)
+            .get(Source.SERVER)
+            .await()
+        return snapshot.exists()
+    }
+
+    override suspend fun isAdministrationActive(administrationId: String): Boolean? {
+        val snapshot = firestore.collection("administrations")
+            .document(administrationId)
+            .get(Source.SERVER)
+            .await()
+        return snapshot.exists() && snapshot.getBoolean("isActive") == true
+    }
+
+    override suspend fun createSupervisorDocument(input: ValidatedSupervisorInput, uid: String): User {
+        val docRef = firestore.collection("users").document(input.employeeId)
+        val payload = hashMapOf<String, Any?>(
+            "employeeId" to input.employeeId,
+            "uid" to uid,
+            "fullName" to input.fullName,
+            "role" to UserRole.SUPERVISOR.name,
+            "administrationId" to input.administrationId,
+            "internalEmail" to input.internalEmail,
+            "isActive" to input.isActive,
+            "isApproved" to input.isApproved,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+        if (input.specialization != null) {
+            payload["specialization"] = input.specialization
+        }
+        if (input.phone != null) {
+            payload["phone"] = input.phone
+        }
+
+        docRef.set(payload).await()
+
+        val createdAtMillis = runCatching {
+            val savedSnap = docRef.get(Source.SERVER).await()
+            val ts = savedSnap.get("createdAt") as? Timestamp
+            ts?.toDate()?.time
+        }.getOrNull()?.takeIf { it > 0L } ?: System.currentTimeMillis()
+
+        return User(
+            uid = uid,
+            employeeId = input.employeeId,
+            fullName = input.fullName,
+            role = UserRole.SUPERVISOR,
+            administrationId = input.administrationId,
+            specialization = input.specialization,
+            phone = input.phone,
+            internalEmail = input.internalEmail,
+            isActive = input.isActive,
+            isApproved = input.isApproved,
+            createdAt = createdAtMillis
+        )
+    }
+
     private fun mapSnapshotToRawDoc(doc: com.google.firebase.firestore.DocumentSnapshot): RawUserDocument {
         return RawUserDocument(
             documentId = doc.id,
@@ -115,11 +193,27 @@ private class FirebaseUserDirectoryFirestoreGateway(
 }
 
 class UserRemoteDataSource internal constructor(
-    private val gateway: UserDirectoryFirestoreGateway
-) : UserDirectoryRemoteSource {
+    private val gateway: UserDirectoryFirestoreGateway,
+    private val provisioningGateway: SupervisorProvisioningFirestoreGateway? = gateway as? SupervisorProvisioningFirestoreGateway,
+    private val supervisorAuthProvisioner: SupervisorAuthProvisioner? = null
+) : UserDirectoryRemoteSource, SupervisorCreationRemoteSource {
 
     constructor(firestore: FirebaseFirestore) : this(
-        gateway = FirebaseUserDirectoryFirestoreGateway(firestore)
+        gateway = FirebaseUserDirectoryFirestoreGateway(firestore),
+        supervisorAuthProvisioner = null
+    )
+
+    internal constructor(
+        firestore: FirebaseFirestore,
+        supervisorAuthProvisioner: SupervisorAuthProvisioner
+    ) : this(
+        gateway = FirebaseUserDirectoryFirestoreGateway(firestore),
+        supervisorAuthProvisioner = supervisorAuthProvisioner
+    )
+
+    constructor(firestore: FirebaseFirestore, context: Context) : this(
+        gateway = FirebaseUserDirectoryFirestoreGateway(firestore),
+        supervisorAuthProvisioner = SecondaryFirebaseSupervisorAuthProvisioner(context)
     )
 
     override suspend fun fetchCallerProfile(employeeId: String): Result<RemoteUserSnapshotData> {
@@ -179,6 +273,114 @@ class UserRemoteDataSource internal constructor(
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.LIST, "users")
             Result.failure(mapSanitizedException(e))
+        }
+    }
+
+    override suspend fun createSupervisor(
+        requesterRole: UserRole,
+        input: ValidatedSupervisorInput
+    ): Result<User> {
+        if (requesterRole != UserRole.GENERAL_ADMIN) {
+            return Result.failure(
+                UserDirectoryPermissionException("فقط المدير العام يملك صلاحية إضافة موجه جديد.")
+            )
+        }
+        if (input.role != UserRole.SUPERVISOR) {
+            return Result.failure(
+                SupervisorCreationValidationException("لا يُسمح إلا بإنشاء حسابات بدور موجه (SUPERVISOR) من هذه الشاشة.")
+            )
+        }
+
+        val provisioner = supervisorAuthProvisioner
+            ?: return Result.failure(
+                UserDirectoryServerException("خدمة إنشاء حسابات المصادقة المستقلة غير متاحة حاليًا.")
+            )
+        val firestoreGateway = provisioningGateway
+            ?: return Result.failure(
+                UserDirectoryServerException("بوابة حفظ ملفات المستخدمين غير متاحة حاليًا.")
+            )
+
+        // 1. Pre-check server existence & administration status BEFORE touching Firebase Auth
+        val preCheckFailure = try {
+            if (firestoreGateway.userDocumentExists(input.employeeId)) {
+                SupervisorCreationDuplicateException("الرقم الوظيفي مسجل مسبقًا في قاعدة البيانات؛ لا يمكن تكراره.")
+            } else {
+                val adminActive = firestoreGateway.isAdministrationActive(input.administrationId)
+                if (adminActive == false) {
+                    SupervisorCreationValidationException("الإدارة التعليمية المحددة غير موجودة أو معطلة حاليًا.")
+                } else {
+                    null
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, "users/${input.employeeId}")
+            mapSanitizedException(e)
+        }
+        if (preCheckFailure != null) {
+            return Result.failure(preCheckFailure)
+        }
+
+        // 2. Create Auth account on an independent secondary FirebaseApp so active GENERAL_ADMIN session stays intact
+        val authResult = provisioner.createSupervisorAccount(
+            internalEmail = input.internalEmail,
+            initialPassword = input.initialPassword
+        )
+        if (authResult.isFailure) {
+            return Result.failure(
+                authResult.exceptionOrNull()
+                    ?: UserDirectoryServerException("تعذر إنشاء حساب المصادقة للموجه حاليًا.")
+            )
+        }
+
+        val authSession = authResult.getOrThrow()
+        var firestoreSucceeded = false
+        return try {
+            val createdUser = firestoreGateway.createSupervisorDocument(
+                input = input,
+                uid = authSession.account.uid
+            )
+            firestoreSucceeded = true
+            authSession.rollbackHandle.cleanup()
+            Result.success(createdUser)
+        } catch (e: CancellationException) {
+            if (!firestoreSucceeded) {
+                withContext(NonCancellable) {
+                    authSession.rollbackHandle.deleteCreatedUser()
+                }
+            } else {
+                withContext(NonCancellable) {
+                    authSession.rollbackHandle.cleanup()
+                }
+            }
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, "users/${input.employeeId}")
+            val rollbackResult = withContext(NonCancellable) {
+                authSession.rollbackHandle.deleteCreatedUser()
+            }
+            val mapped = mapSanitizedException(e)
+            val baseMessage = when (mapped) {
+                is UserDirectoryPermissionException ->
+                    "رفضت قاعدة البيانات إنشاء ملف الموجه (تحقق من الصلاحيات أو البيانات)."
+                is UserDirectoryNetworkException ->
+                    "تعذر الاتصال بقاعدة البيانات أثناء حفظ ملف الموجه."
+                else ->
+                    "تعذر حفظ ملف الموجه في قاعدة البيانات."
+            }
+            val rollbackMessage = if (rollbackResult.isSuccess) {
+                "$baseMessage تم التراجع عن حساب المصادقة لتفادي ترك حساب يتيم."
+            } else {
+                "$baseMessage تعذر حذف حساب المصادقة المؤقت تلقائيًا؛ يرجى تنظيف الحساب يدويًا من لوحة Firebase."
+            }
+            Result.failure(
+                SupervisorCreationPersistenceException(
+                    message = rollbackMessage,
+                    authRollbackSucceeded = rollbackResult.isSuccess,
+                    cause = mapped
+                )
+            )
         }
     }
 

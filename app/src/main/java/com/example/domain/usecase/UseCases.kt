@@ -124,6 +124,14 @@ class RefreshUsersUseCase(
     }
 }
 
+class CreateSupervisorUseCase(
+    private val userRepository: UserRepository
+) {
+    suspend operator fun invoke(request: com.example.security.CreateSupervisorRequest): Result<User> {
+        return userRepository.createSupervisor(request)
+    }
+}
+
 class ObserveMonthlyPlansUseCase(
     private val monthlyPlanRepository: MonthlyPlanRepository
 ) {

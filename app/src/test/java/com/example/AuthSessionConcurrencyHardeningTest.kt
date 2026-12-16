@@ -2097,6 +2097,10 @@ class AuthSessionConcurrencyHardeningTest {
                 userRepo.getUsers(roleFilter, administrationFilter)
 
             override suspend fun refreshUsers(): Result<Unit> = userRepo.refreshUsers()
+
+            override suspend fun createSupervisor(
+                request: com.example.security.CreateSupervisorRequest
+            ): Result<User> = userRepo.createSupervisor(request)
         }
 
         val controlledAuthRepo = AuthRepositoryImpl(
@@ -2465,13 +2469,16 @@ class AuthSessionConcurrencyHardeningTest {
                             scope == "AuthSdkOperationCoordinator" &&
                             method == "signInWithEmailAndPassword" &&
                             line.substring(0, match.range.first).trimEnd().endsWith("authClient")
+                        val isAllowedSecondaryProvisioner =
+                            relPath == "data/remote/SecondarySupervisorAuthProvisioner.kt" &&
+                                scope == "SecondaryFirebaseSupervisorAuthProvisioner" &&
+                                method == "createUserWithEmailAndPassword"
 
-                        if (isAllowedBackend) {
-                            backendSignInCount++
-                        } else if (isAllowedCoordinator) {
-                            coordinatorSignInCount++
-                        } else {
-                            violations += "$relPath:$lineNo (scope=$scope): uncoordinated SDK method '$method'"
+                        when {
+                            isAllowedBackend -> backendSignInCount++
+                            isAllowedCoordinator -> coordinatorSignInCount++
+                            isAllowedSecondaryProvisioner -> Unit
+                            else -> violations += "$relPath:$lineNo (scope=$scope): uncoordinated SDK method '$method'"
                         }
                     }
 
@@ -2484,6 +2491,10 @@ class AuthSessionConcurrencyHardeningTest {
                         val isAllowedCoordinator = relPath == "data/remote/AuthSdkOperationCoordinator.kt" &&
                             scope == "AuthSdkOperationCoordinator" &&
                             receiver == "authClient"
+                        val isAllowedSecondaryProvisioner =
+                            relPath == "data/remote/SecondarySupervisorAuthProvisioner.kt" &&
+                                scope == "SecondaryFirebaseSupervisorAuthProvisioner" &&
+                                receiver == "secondaryAuth"
                         val isAllowedUseCase = relPath == "domain/usecase/UseCases.kt" &&
                             scope == "SignOutUseCase" &&
                             receiver == "authRepository" &&
@@ -2495,7 +2506,7 @@ class AuthSessionConcurrencyHardeningTest {
                         when {
                             isAllowedBackend -> backendSignOutCount++
                             isAllowedCoordinator -> coordinatorSignOutCount++
-                            isAllowedUseCase || isAllowedRemoteDelegate -> Unit
+                            isAllowedSecondaryProvisioner || isAllowedUseCase || isAllowedRemoteDelegate -> Unit
                             else -> violations += "$relPath:$lineNo (scope=$scope): uncoordinated '$receiver.signOut()'"
                         }
                     }
@@ -2515,6 +2526,11 @@ class AuthSessionConcurrencyHardeningTest {
                                     (scope == "AuthRemoteDataSource" &&
                                         !line.contains("FirebaseAuth.getInstance") &&
                                         !line.contains(".currentUser"))
+                            "data/remote/SecondarySupervisorAuthProvisioner.kt" ->
+                                (scope == "<top-level>" || scope == "SecondaryFirebaseSupervisorAuthProvisioner") &&
+                                    !line.contains("FirebaseAuth.getInstance()") &&
+                                    !line.contains(".currentUser") &&
+                                    !line.contains(".signIn")
                             "data/remote/FirebaseAuthSessionProvider.kt" ->
                                 (scope == "<top-level>" ||
                                     scope == "FirebaseAuthStateListenable" ||
