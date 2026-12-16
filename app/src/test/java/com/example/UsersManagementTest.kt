@@ -1,6 +1,7 @@
 package com.example
 
 import android.content.Context
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -12,6 +13,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.lifecycle.ViewModelStore
@@ -39,6 +41,7 @@ import com.example.domain.usecase.GetAdministrationsUseCase
 import com.example.domain.usecase.GetUsersUseCase
 import com.example.domain.usecase.RefreshAdministrationsUseCase
 import com.example.domain.usecase.RefreshUsersUseCase
+import com.example.presentation.admin.UserStatusFilter
 import com.example.presentation.admin.UsersTabContent
 import com.example.presentation.admin.UsersUiState
 import com.example.presentation.admin.UsersViewModel
@@ -851,5 +854,211 @@ class UsersManagementTest {
         assertEquals(null, db.userDao().getUser("mgr_cairo_other"))
         // Valid in-scope supervisor WAS inserted
         assertEquals("موجه القاهرة", db.userDao().getUser("sup_cairo")?.fullName)
+    }
+
+    // 10. ADMINISTRATION_MANAGER filters supervisors by specialization and status when data is available
+    @Test
+    fun scenario10_administrationManagerFiltersSupervisorsBySpecializationAndStatus() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        try {
+            val manager = makeDomainUser(
+                "mgrcairo", "uid_mgr_cairo", "مدير القاهرة", UserRole.ADMINISTRATION_MANAGER, "admin_cairo"
+            )
+            sessionSnapshot = AuthSessionSnapshot.Authenticated(
+                AuthenticatedAuthSession("uid_mgr_cairo", "emp.mgrcairo@system.internal", 100L)
+            )
+            fakeGateway.callerProfiles["mgrcairo"] = makeSnapshot(
+                "mgrcairo", "uid_mgr_cairo", "مدير القاهرة", UserRole.ADMINISTRATION_MANAGER, "admin_cairo"
+            )
+            fakeGateway.allDocs = listOf(
+                makeRawDoc("mgrcairo", "uid_mgr_cairo", "مدير القاهرة", UserRole.ADMINISTRATION_MANAGER, "admin_cairo"),
+                makeRawDoc("sup_math", "uid_sup_m", "موجه رياضيات نشط", UserRole.SUPERVISOR, "admin_cairo", "رياضيات", isActive = true, isApproved = true),
+                makeRawDoc("sup_sci_inactive", "uid_sup_s", "موجه علوم معطل", UserRole.SUPERVISOR, "admin_cairo", "علوم", isActive = false, isApproved = true),
+                makeRawDoc("sup_pending", "uid_sup_p", "موجه رياضيات بانتظار الاعتماد", UserRole.SUPERVISOR, "admin_cairo", "رياضيات", isActive = true, isApproved = false),
+                makeRawDoc("sup_giza_physics", "uid_sup_g", "موجه فيزياء الجيزة", UserRole.SUPERVISOR, "admin_giza", "فيزياء", isActive = true, isApproved = true)
+            )
+
+            val vmStore = ViewModelStore()
+            val viewModel = UsersViewModel(
+                getUsersUseCase = GetUsersUseCase(userRepository),
+                refreshUsersUseCase = RefreshUsersUseCase(userRepository),
+                getAdministrationsUseCase = GetAdministrationsUseCase(supervisionRepository),
+                refreshAdministrationsUseCase = RefreshAdministrationsUseCase(supervisionRepository),
+                currentUser = manager
+            )
+            vmStore.put("users", viewModel)
+            try {
+                advanceUntilIdle()
+                assertEquals(listOf("رياضيات", "علوم"), viewModel.uiState.value.availableSpecializations)
+
+                composeTestRule.setContent {
+                    var state by remember { mutableStateOf(viewModel.uiState.value) }
+                    UsersTabContent(
+                        uiState = state,
+                        onSearchQueryChange = {
+                            viewModel.onSearchQueryChange(it)
+                            state = viewModel.uiState.value
+                        },
+                        onRoleFilterChange = {
+                            viewModel.setRoleFilter(it)
+                            state = viewModel.uiState.value
+                        },
+                        onAdministrationFilterChange = {
+                            viewModel.setAdministrationFilter(it)
+                            state = viewModel.uiState.value
+                        },
+                        onRefresh = viewModel::refresh,
+                        onUserClick = {
+                            viewModel.selectUserForDetail(it)
+                            state = viewModel.uiState.value
+                        },
+                        onDismissDetail = {
+                            viewModel.selectUserForDetail(null)
+                            state = viewModel.uiState.value
+                        },
+                        onClearError = {
+                            viewModel.clearError()
+                            state = viewModel.uiState.value
+                        },
+                        onSpecializationFilterChange = {
+                            viewModel.setSpecializationFilter(it)
+                            state = viewModel.uiState.value
+                        },
+                        onStatusFilterChange = {
+                            viewModel.setStatusFilter(it)
+                            state = viewModel.uiState.value
+                        }
+                    )
+                }
+
+                // Role and administration filters must NOT be shown to ADMINISTRATION_MANAGER
+                composeTestRule.onNodeWithTag("role_filter_dropdown").assertDoesNotExist()
+                composeTestRule.onNodeWithTag("admin_filter_dropdown").assertDoesNotExist()
+                // Specialization and status filters ARE shown
+                composeTestRule.onNodeWithTag("specialization_filter_dropdown").assertIsDisplayed()
+                composeTestRule.onNodeWithTag("status_filter_dropdown").assertIsDisplayed()
+
+                // All 3 scoped supervisors visible initially, Giza supervisor excluded
+                composeTestRule.onNodeWithTag("users_list").performScrollToNode(hasTestTag("user_item_sup_math"))
+                composeTestRule.onNodeWithTag("user_item_sup_math").assertIsDisplayed()
+                composeTestRule.onNodeWithTag("user_item_sup_giza_physics").assertDoesNotExist()
+
+                // Filter by specialization "رياضيات" via UI dropdown click
+                composeTestRule.onNodeWithTag("specialization_filter_dropdown").performClick()
+                composeTestRule.onNodeWithTag("specialization_option_رياضيات").performScrollTo().performClick()
+                composeTestRule.waitForIdle()
+                assertEquals("رياضيات", viewModel.uiState.value.selectedSpecializationFilter)
+                composeTestRule.onNodeWithTag("users_list").performScrollToNode(hasTestTag("user_item_sup_math"))
+                composeTestRule.onNodeWithTag("user_item_sup_math").assertIsDisplayed()
+                composeTestRule.onNodeWithTag("users_list").performScrollToNode(hasTestTag("user_item_sup_pending"))
+                composeTestRule.onNodeWithTag("user_item_sup_pending").assertIsDisplayed()
+                composeTestRule.onNodeWithTag("user_item_sup_sci_inactive").assertDoesNotExist()
+
+                // Combine with status filter PENDING_APPROVAL via UI dropdown click
+                composeTestRule.onNodeWithTag("status_filter_dropdown").performClick()
+                composeTestRule.onNodeWithTag("status_option_PENDING_APPROVAL").performScrollTo().performClick()
+                composeTestRule.waitForIdle()
+                assertEquals(UserStatusFilter.PENDING_APPROVAL, viewModel.uiState.value.selectedStatusFilter)
+                composeTestRule.onNodeWithTag("user_item_sup_pending").assertIsDisplayed()
+                composeTestRule.onNodeWithTag("user_item_sup_math").assertDoesNotExist()
+
+                // Filter by status INACTIVE across all specializations
+                composeTestRule.onNodeWithTag("specialization_filter_dropdown").performClick()
+                composeTestRule.onNodeWithTag("specialization_option_all").performScrollTo().performClick()
+                composeTestRule.onNodeWithTag("status_filter_dropdown").performClick()
+                composeTestRule.onNodeWithTag("status_option_INACTIVE").performScrollTo().performClick()
+                composeTestRule.waitForIdle()
+                assertEquals(null, viewModel.uiState.value.selectedSpecializationFilter)
+                assertEquals(UserStatusFilter.INACTIVE, viewModel.uiState.value.selectedStatusFilter)
+                composeTestRule.onNodeWithTag("user_item_sup_sci_inactive").assertIsDisplayed()
+                composeTestRule.onNodeWithTag("user_item_sup_math").assertDoesNotExist()
+                composeTestRule.onNodeWithTag("user_item_sup_pending").assertDoesNotExist()
+            } finally {
+                vmStore.clear()
+            }
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    // 11. Protected fields remain read-only; no escalation or mutation controls exposed
+    @Test
+    fun scenario11_protectedFieldsReadOnlyAndNoMutationControlsExposed() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        try {
+            val admin = makeDomainUser("admin01", "uid_admin", "المدير العام", UserRole.GENERAL_ADMIN, "ALL")
+            val manager = makeDomainUser("mgr01", "uid_mgr1", "مدير إدارة القاهرة", UserRole.ADMINISTRATION_MANAGER, "admin_cairo")
+            val outOfScopeSup = makeDomainUser("sup_giza", "uid_sup_g", "موجه الجيزة", UserRole.SUPERVISOR, "admin_giza")
+
+            sessionSnapshot = AuthSessionSnapshot.Authenticated(
+                AuthenticatedAuthSession("uid_mgr1", "emp.mgr01@system.internal", 100L)
+            )
+            fakeGateway.callerProfiles["mgr01"] = makeSnapshot(
+                "mgr01", "uid_mgr1", "مدير إدارة القاهرة", UserRole.ADMINISTRATION_MANAGER, "admin_cairo"
+            )
+            fakeGateway.allDocs = listOf(
+                makeRawDoc("mgr01", "uid_mgr1", "مدير إدارة القاهرة", UserRole.ADMINISTRATION_MANAGER, "admin_cairo"),
+                makeRawDoc("sup_cairo", "uid_sup_c", "موجه القاهرة", UserRole.SUPERVISOR, "admin_cairo", "لغة عربية", "01099887766")
+            )
+
+            val managerVmStore = ViewModelStore()
+            val managerVm = UsersViewModel(
+                getUsersUseCase = GetUsersUseCase(userRepository),
+                refreshUsersUseCase = RefreshUsersUseCase(userRepository),
+                getAdministrationsUseCase = GetAdministrationsUseCase(supervisionRepository),
+                refreshAdministrationsUseCase = RefreshAdministrationsUseCase(supervisionRepository),
+                currentUser = manager
+            )
+            managerVmStore.put("users", managerVm)
+            try {
+                advanceUntilIdle()
+                // Manager cannot open detail dialog for out-of-scope user
+                managerVm.selectUserForDetail(outOfScopeSup)
+                assertEquals(null, managerVm.uiState.value.selectedUserForDetail)
+            } finally {
+                managerVmStore.clear()
+            }
+
+            // Detail dialog for GENERAL_ADMIN must only display read-only info with no edit/escalation controls
+            val inspected = makeDomainUser(
+                "mgr01", "uid_mgr1", "مدير إدارة القاهرة", UserRole.ADMINISTRATION_MANAGER, "admin_cairo",
+                specialization = "إدارة تربوية", phone = "01055566677", isActive = true, isApproved = true
+            )
+            composeTestRule.setContent {
+                UsersTabContent(
+                    uiState = UsersUiState(
+                        users = listOf(inspected),
+                        currentUser = admin,
+                        selectedUserForDetail = inspected
+                    ),
+                    onSearchQueryChange = {},
+                    onRoleFilterChange = {},
+                    onAdministrationFilterChange = {},
+                    onRefresh = {},
+                    onUserClick = {},
+                    onDismissDetail = {},
+                    onClearError = {}
+                )
+            }
+
+            composeTestRule.onNodeWithTag("user_detail_dialog").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("close_user_detail_button").assertIsDisplayed()
+            assertEquals(2, composeTestRule.onAllNodesWithText("مدير إدارة القاهرة").fetchSemanticsNodes().size)
+            composeTestRule.onNodeWithText("01055566677").assertIsDisplayed()
+            composeTestRule.onNodeWithText("إدارة تربوية").assertIsDisplayed()
+            // Sensitive credentials remain hidden
+            assertTrue(composeTestRule.onAllNodesWithText("uid_mgr1").fetchSemanticsNodes().isEmpty())
+            assertTrue(composeTestRule.onAllNodesWithText("emp.mgr01@system.internal").fetchSemanticsNodes().isEmpty())
+            // No mutation / escalation controls exist
+            assertTrue(composeTestRule.onAllNodesWithText("تعديل").fetchSemanticsNodes().isEmpty())
+            assertTrue(composeTestRule.onAllNodesWithText("حفظ").fetchSemanticsNodes().isEmpty())
+            assertTrue(composeTestRule.onAllNodesWithText("ترقية").fetchSemanticsNodes().isEmpty())
+            assertTrue(composeTestRule.onAllNodesWithText("حذف").fetchSemanticsNodes().isEmpty())
+            assertTrue(composeTestRule.onAllNodesWithText("تغيير كلمة المرور").fetchSemanticsNodes().isEmpty())
+        } finally {
+            Dispatchers.resetMain()
+        }
     }
 }

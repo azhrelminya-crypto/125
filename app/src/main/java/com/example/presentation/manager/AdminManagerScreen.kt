@@ -190,7 +190,9 @@ fun AdminManagerScreen(
                     onRefresh = usersViewModel::refresh,
                     onUserClick = usersViewModel::selectUserForDetail,
                     onDismissDetail = { usersViewModel.selectUserForDetail(null) },
-                    onClearError = usersViewModel::clearError
+                    onClearError = usersViewModel::clearError,
+                    onSpecializationFilterChange = usersViewModel::setSpecializationFilter,
+                    onStatusFilterChange = usersViewModel::setStatusFilter
                 )
             }
         }

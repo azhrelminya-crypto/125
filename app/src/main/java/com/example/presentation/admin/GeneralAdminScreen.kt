@@ -225,7 +225,9 @@ fun GeneralAdminScreen(
                     onRefresh = usersViewModel::refresh,
                     onUserClick = usersViewModel::selectUserForDetail,
                     onDismissDetail = { usersViewModel.selectUserForDetail(null) },
-                    onClearError = usersViewModel::clearError
+                    onClearError = usersViewModel::clearError,
+                    onSpecializationFilterChange = usersViewModel::setSpecializationFilter,
+                    onStatusFilterChange = usersViewModel::setStatusFilter
                 )
                 4 -> AdminTabContent("التقارير والمؤشرات الإدارية", "استخراج التقارير اليومية والشهرية وتصديرها PDF / CSV.")
             }

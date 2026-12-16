@@ -18,15 +18,26 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+enum class UserStatusFilter(val label: String) {
+    ALL("جميع الحالات"),
+    ACTIVE("نشط"),
+    INACTIVE("معطل"),
+    APPROVED("معتمد"),
+    PENDING_APPROVAL("بانتظار الاعتماد")
+}
+
 data class UsersUiState(
     val users: List<User> = emptyList(),
     val administrations: List<Administration> = emptyList(),
+    val availableSpecializations: List<String> = emptyList(),
     val isLoading: Boolean = false,
     val isRefreshing: Boolean = false,
     val isAccessDenied: Boolean = false,
     val searchQuery: String = "",
     val selectedRoleFilter: UserRole? = null,
     val selectedAdministrationFilter: String? = null,
+    val selectedSpecializationFilter: String? = null,
+    val selectedStatusFilter: UserStatusFilter = UserStatusFilter.ALL,
     val selectedUserForDetail: User? = null,
     val errorMessage: String? = null,
     val isOfflineCachedNotice: Boolean = false,
@@ -103,6 +114,9 @@ class UsersViewModel(
             _uiState.update {
                 it.copy(
                     users = emptyList(),
+                    availableSpecializations = emptyList(),
+                    selectedSpecializationFilter = null,
+                    selectedStatusFilter = UserStatusFilter.ALL,
                     isAccessDenied = true,
                     selectedUserForDetail = null
                 )
@@ -126,8 +140,17 @@ class UsersViewModel(
         observeUsersJob = viewModelScope.launch {
             getUsersUseCase(roleFilter, adminFilter).collect { list ->
                 _uiState.update { current ->
+                    val visibleUsers = if (current.isAccessDenied) emptyList() else list
+                    val specializations = visibleUsers
+                        .mapNotNull { it.specialization?.trim()?.takeIf { spec -> spec.isNotEmpty() } }
+                        .distinct()
+                        .sorted()
+                    val activeSpecFilter = current.selectedSpecializationFilter
+                        ?.takeIf { visibleUsers.isEmpty() || it in specializations }
                     current.copy(
-                        users = if (current.isAccessDenied) emptyList() else list
+                        users = visibleUsers,
+                        availableSpecializations = specializations,
+                        selectedSpecializationFilter = activeSpecFilter
                     )
                 }
             }
@@ -144,6 +167,17 @@ class UsersViewModel(
         if (currentUser.role != UserRole.GENERAL_ADMIN || _uiState.value.isAccessDenied) return
         _uiState.update { it.copy(selectedAdministrationFilter = adminId) }
         observeUsers()
+    }
+
+    fun setSpecializationFilter(specialization: String?) {
+        if (_uiState.value.isAccessDenied) return
+        val normalized = specialization?.trim()?.takeIf { it.isNotEmpty() }
+        _uiState.update { it.copy(selectedSpecializationFilter = normalized) }
+    }
+
+    fun setStatusFilter(status: UserStatusFilter) {
+        if (_uiState.value.isAccessDenied) return
+        _uiState.update { it.copy(selectedStatusFilter = status) }
     }
 
     fun onSearchQueryChange(query: String) {
@@ -211,6 +245,9 @@ class UsersViewModel(
                                 isRefreshing = false,
                                 isAccessDenied = true,
                                 users = emptyList(),
+                                availableSpecializations = emptyList(),
+                                selectedSpecializationFilter = null,
+                                selectedStatusFilter = UserStatusFilter.ALL,
                                 selectedUserForDetail = null,
                                 isOfflineCachedNotice = false,
                                 errorMessage = error.message ?: "ليس لديك صلاحية للوصول إلى دليل المستخدمين."

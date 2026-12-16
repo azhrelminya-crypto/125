@@ -34,7 +34,9 @@ fun UsersTabContent(
     onRefresh: () -> Unit,
     onUserClick: (User) -> Unit,
     onDismissDetail: () -> Unit,
-    onClearError: () -> Unit
+    onClearError: () -> Unit,
+    onSpecializationFilterChange: (String?) -> Unit = {},
+    onStatusFilterChange: (UserStatusFilter) -> Unit = {}
 ) {
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
         if (uiState.isAccessDenied) {
@@ -71,11 +73,37 @@ fun UsersTabContent(
             uiState.administrations.associateBy({ it.administrationId }, { it.name })
         }
 
+        val availableSpecializations = remember(uiState.availableSpecializations, uiState.users, currentUser) {
+            if (uiState.availableSpecializations.isNotEmpty()) {
+                uiState.availableSpecializations
+            } else {
+                uiState.users
+                    .filter { user ->
+                        when (currentUser?.role) {
+                            UserRole.ADMINISTRATION_MANAGER ->
+                                user.role == UserRole.SUPERVISOR && user.administrationId == currentUser.administrationId
+                            UserRole.GENERAL_ADMIN -> true
+                            else -> false
+                        }
+                    }
+                    .mapNotNull { it.specialization?.trim()?.takeIf { spec -> spec.isNotEmpty() } }
+                    .distinct()
+                    .sorted()
+            }
+        }
+
+        val hasScopedUsersForManager = remember(uiState.users, currentUser) {
+            currentUser?.role == UserRole.ADMINISTRATION_MANAGER &&
+                uiState.users.any { it.role == UserRole.SUPERVISOR && it.administrationId == currentUser.administrationId }
+        }
+
         val filteredUsers = remember(
             uiState.users,
             uiState.searchQuery,
             uiState.selectedRoleFilter,
             uiState.selectedAdministrationFilter,
+            uiState.selectedSpecializationFilter,
+            uiState.selectedStatusFilter,
             currentUser
         ) {
             uiState.users.filter { user ->
@@ -107,7 +135,18 @@ fun UsersTabContent(
                         user.administrationId == uiState.selectedAdministrationFilter
                 }
 
-                matchesSearch && matchesRole && matchesAdmin
+                val matchesSpecialization = uiState.selectedSpecializationFilter.isNullOrBlank() ||
+                    user.specialization?.trim() == uiState.selectedSpecializationFilter.trim()
+
+                val matchesStatus = when (uiState.selectedStatusFilter) {
+                    UserStatusFilter.ALL -> true
+                    UserStatusFilter.ACTIVE -> user.isActive
+                    UserStatusFilter.INACTIVE -> !user.isActive
+                    UserStatusFilter.APPROVED -> user.isApproved
+                    UserStatusFilter.PENDING_APPROVAL -> !user.isApproved
+                }
+
+                matchesSearch && matchesRole && matchesAdmin && matchesSpecialization && matchesStatus
             }
         }
 
@@ -296,6 +335,99 @@ fun UsersTabContent(
                     }
                 }
                 Spacer(modifier = Modifier.height(8.dp))
+                if (availableSpecializations.isNotEmpty() || hasScopedUsersForManager) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (availableSpecializations.isNotEmpty()) {
+                            var specMenuExpanded by remember { mutableStateOf(false) }
+                            ExposedDropdownMenuBox(
+                                expanded = specMenuExpanded,
+                                onExpandedChange = { specMenuExpanded = !specMenuExpanded },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                OutlinedTextField(
+                                    value = uiState.selectedSpecializationFilter ?: "جميع التخصصات",
+                                    onValueChange = {},
+                                    readOnly = true,
+                                    label = { Text("التخصص") },
+                                    trailingIcon = {
+                                        ExposedDropdownMenuDefaults.TrailingIcon(expanded = specMenuExpanded)
+                                    },
+                                    modifier = Modifier
+                                        .menuAnchor(MenuAnchorType.PrimaryNotEditable, enabled = true)
+                                        .fillMaxWidth()
+                                        .testTag("specialization_filter_dropdown"),
+                                    textStyle = MaterialTheme.typography.bodySmall
+                                )
+                                ExposedDropdownMenu(
+                                    expanded = specMenuExpanded,
+                                    onDismissRequest = { specMenuExpanded = false }
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("جميع التخصصات") },
+                                        onClick = {
+                                            onSpecializationFilterChange(null)
+                                            specMenuExpanded = false
+                                        },
+                                        modifier = Modifier.testTag("specialization_option_all")
+                                    )
+                                    availableSpecializations.forEach { spec ->
+                                        DropdownMenuItem(
+                                            text = { Text(spec) },
+                                            onClick = {
+                                                onSpecializationFilterChange(spec)
+                                                specMenuExpanded = false
+                                            },
+                                            modifier = Modifier.testTag("specialization_option_$spec")
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (hasScopedUsersForManager) {
+                            var statusMenuExpanded by remember { mutableStateOf(false) }
+                            ExposedDropdownMenuBox(
+                                expanded = statusMenuExpanded,
+                                onExpandedChange = { statusMenuExpanded = !statusMenuExpanded },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                OutlinedTextField(
+                                    value = uiState.selectedStatusFilter.label,
+                                    onValueChange = {},
+                                    readOnly = true,
+                                    label = { Text("الحالة") },
+                                    trailingIcon = {
+                                        ExposedDropdownMenuDefaults.TrailingIcon(expanded = statusMenuExpanded)
+                                    },
+                                    modifier = Modifier
+                                        .menuAnchor(MenuAnchorType.PrimaryNotEditable, enabled = true)
+                                        .fillMaxWidth()
+                                        .testTag("status_filter_dropdown"),
+                                    textStyle = MaterialTheme.typography.bodySmall
+                                )
+                                ExposedDropdownMenu(
+                                    expanded = statusMenuExpanded,
+                                    onDismissRequest = { statusMenuExpanded = false }
+                                ) {
+                                    UserStatusFilter.entries.forEach { statusOption ->
+                                        DropdownMenuItem(
+                                            text = { Text(statusOption.label) },
+                                            onClick = {
+                                                onStatusFilterChange(statusOption)
+                                                statusMenuExpanded = false
+                                            },
+                                            modifier = Modifier.testTag("status_option_${statusOption.name}")
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
             }
 
             if (uiState.isOfflineCachedNotice) {
