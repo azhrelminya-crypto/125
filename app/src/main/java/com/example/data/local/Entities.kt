@@ -1,6 +1,7 @@
 package com.example.data.local
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
 @Entity(tableName = "users")
@@ -79,7 +80,12 @@ data class PlanHistoryEntity(
     val createdAt: Long
 )
 
-@Entity(tableName = "visits")
+@Entity(
+    tableName = "visits",
+    indices = [
+        Index(value = ["syncStatus"])
+    ]
+)
 data class VisitEntity(
     @PrimaryKey val visitId: String,
     val uid: String?,
@@ -102,12 +108,37 @@ data class VisitEntity(
     val syncStatus: String
 )
 
-@Entity(tableName = "sync_queue")
+object SyncQueueStatus {
+    const val PENDING = "PENDING"
+    const val IN_PROGRESS = "IN_PROGRESS"
+    const val FAILED = "FAILED"
+    const val COMPLETED = "COMPLETED"
+}
+
+object SyncQueueOperationType {
+    const val CREATE_VISIT = "CREATE_VISIT"
+}
+
+object SyncQueueEntityType {
+    const val VISIT = "VISIT"
+}
+
+@Entity(
+    tableName = "sync_queue",
+    indices = [
+        Index(value = ["entityType", "entityId"]),
+        Index(value = ["status"])
+    ]
+)
 data class SyncQueueEntity(
     @PrimaryKey val queueId: String,
     val operationType: String,
     val entityType: String,
+    val entityId: String = "",
     val payloadJson: String,
+    val status: String = SyncQueueStatus.PENDING,
     val retryCount: Int,
+    val lastError: String? = null,
+    val lastAttemptAt: Long? = null,
     val createdAt: Long
 )

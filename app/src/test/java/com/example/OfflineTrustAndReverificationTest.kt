@@ -5,7 +5,14 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.AppDatabase
 import com.example.data.local.AuthPreferences
+import com.example.data.local.UserEntity
+import com.example.data.remote.AuthBackendClient
+import com.example.data.remote.AuthBackendUser
+import com.example.data.remote.AuthRemoteDataSource
 import com.example.data.remote.AuthSessionTracker
+import com.example.data.remote.AuthStateListenable
+import com.example.data.remote.NetworkConnectivityChecker
+import com.example.data.remote.UserProfileServerSource
 import com.example.data.remote.VisitFirestoreMapper
 import com.example.data.remote.VisitMappingResult
 import com.example.data.remote.VisitWriteAuthorizationResult
@@ -26,6 +33,7 @@ import com.example.domain.repository.AuthSessionReadBlockReason
 import com.example.domain.repository.AuthSessionSnapshot
 import com.example.domain.repository.AuthenticatedAuthSession
 import com.example.domain.repository.SaveVisitResult
+import com.example.security.RemoteUserSnapshotData
 import com.example.security.VisitValidationError
 import com.example.security.VisitValidator
 import com.google.firebase.Timestamp
@@ -380,6 +388,98 @@ class OfflineTrustAndReverificationTest {
         assertEquals(verifiedSup.employeeId, payload["employeeId"])
         assertEquals("assign_a1", payload["assignmentId"])
         assertEquals(Timestamp(Date(originalCreatedAt)), payload["createdAt"])
+    }
+
+    @Test
+    fun authRemoteDataSource_offlineFastPath_skipsAuthAndFirestoreAndAllowsOfflineCachedSession() = runBlocking {
+        var backendSignInCalls = 0
+        var backendSignOutCalls = 0
+        var profileServerFetchCalls = 0
+        var backendCurrentUser: AuthBackendUser? = AuthBackendUser(
+            uid = "uid_sup_offline",
+            email = "emp.supoff1@system.internal"
+        )
+
+        val countingAuthClient = object : AuthBackendClient {
+            override val currentUser: AuthBackendUser?
+                get() = backendCurrentUser
+
+            override suspend fun signInWithEmailAndPassword(email: String, password: String): AuthBackendUser? {
+                backendSignInCalls++
+                return backendCurrentUser
+            }
+
+            override fun signOut() {
+                backendSignOutCalls++
+                backendCurrentUser = null
+            }
+        }
+        val countingProfileSource = object : UserProfileServerSource {
+            override suspend fun fetchUserProfileFromServer(employeeId: String): RemoteUserSnapshotData {
+                profileServerFetchCalls++
+                error("Should not hit Firestore Source.SERVER while offline")
+            }
+        }
+        val noOpListenable = object : AuthStateListenable {
+            override fun addAuthStateListener(listener: (String?) -> Unit): AutoCloseable = AutoCloseable {}
+        }
+        val tracker = AuthSessionTracker(noOpListenable)
+        val offlineRemote = AuthRemoteDataSource(
+            authClient = countingAuthClient,
+            profileSource = countingProfileSource,
+            sessionTracker = tracker,
+            connectivityChecker = NetworkConnectivityChecker { false }
+        )
+
+        // 1. Offline signInAndVerify fast-paths to NETWORK_UNAVAILABLE without triggering FirebaseAuth/Recaptcha
+        val signInFailure = offlineRemote.signInAndVerify("supoff1", "secret123")
+        assertTrue(signInFailure is AuthOutcome.Failure)
+        assertEquals(AuthFailureReason.NETWORK_UNAVAILABLE, (signInFailure as AuthOutcome.Failure).reason)
+        assertEquals(0, backendSignInCalls)
+        assertEquals(0, profileServerFetchCalls)
+
+        // 2. Offline verifyCurrentSession fast-paths to NETWORK_UNAVAILABLE without calling users/{empId}.get(Source.SERVER) or signing out
+        val verifyFailure = offlineRemote.verifyCurrentSession()
+        assertTrue(verifyFailure is AuthOutcome.Failure)
+        assertEquals(AuthFailureReason.NETWORK_UNAVAILABLE, (verifyFailure as AuthOutcome.Failure).reason)
+        assertEquals(0, profileServerFetchCalls)
+        assertEquals(0, backendSignOutCalls)
+
+        // 3. Combined with cached Room user and keepSignedIn=true, AuthRepositoryImpl restores OfflineCached session
+        val cachedUser = supervisorUser(
+            uid = "uid_sup_offline",
+            employeeId = "supoff1",
+            administrationId = "admin_a"
+        )
+        db.userDao().insertUser(
+            UserEntity(
+                employeeId = cachedUser.employeeId,
+                uid = cachedUser.uid,
+                fullName = cachedUser.fullName,
+                role = cachedUser.role.name,
+                administrationId = cachedUser.administrationId,
+                specialization = cachedUser.specialization,
+                phone = cachedUser.phone,
+                internalEmail = cachedUser.internalEmail,
+                isActive = cachedUser.isActive,
+                isApproved = cachedUser.isApproved,
+                createdAt = cachedUser.createdAt
+            )
+        )
+        authPrefs.saveLoginPreferences(
+            employeeId = cachedUser.employeeId,
+            rememberEmployeeId = true,
+            keepSignedIn = true
+        )
+        val repoWithOfflineRemote = AuthRepositoryImpl(
+            remoteDataSource = offlineRemote,
+            userRepository = userRepo,
+            authPreferences = authPrefs
+        )
+        val offlineSession = repoWithOfflineRemote.verifyActiveSession()
+        assertTrue(offlineSession is AuthOutcome.Success)
+        assertTrue((offlineSession as AuthOutcome.Success).verificationState is AuthVerificationState.OfflineCached)
+        assertEquals(0, profileServerFetchCalls)
     }
 
     private class FakeAuthRemoteGateway : AuthRemoteGateway {

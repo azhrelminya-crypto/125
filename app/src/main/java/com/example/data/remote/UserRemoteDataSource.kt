@@ -1,6 +1,7 @@
 package com.example.data.remote
 
 import android.content.Context
+import android.util.Log
 import com.example.domain.model.User
 import com.example.domain.model.UserRole
 import com.example.security.EmployeeIdAuthMapper
@@ -72,10 +73,12 @@ private class FirebaseUserDirectoryFirestoreGateway(
 ) : UserDirectoryFirestoreGateway, SupervisorProvisioningFirestoreGateway {
 
     override suspend fun getCallerProfileDocument(employeeId: String): RemoteUserSnapshotData {
-        val snapshot = firestore.collection("users")
-            .document(employeeId)
-            .get(Source.SERVER)
-            .await()
+        val snapshot = retryOnceOnTransientUnavailable {
+            firestore.collection("users")
+                .document(employeeId)
+                .get(Source.SERVER)
+                .await()
+        }
 
         return RemoteUserSnapshotData(
             exists = snapshot.exists(),
@@ -95,19 +98,23 @@ private class FirebaseUserDirectoryFirestoreGateway(
     }
 
     override suspend fun listAllUserDocuments(): List<RawUserDocument> {
-        val snapshot = firestore.collection("users")
-            .get(Source.SERVER)
-            .await()
+        val snapshot = retryOnceOnTransientUnavailable {
+            firestore.collection("users")
+                .get(Source.SERVER)
+                .await()
+        }
         return snapshot.documents.map { doc ->
             mapSnapshotToRawDoc(doc)
         }
     }
 
     override suspend fun listUserDocumentsByAdministration(administrationId: String): List<RawUserDocument> {
-        val snapshot = firestore.collection("users")
-            .whereEqualTo("administrationId", administrationId)
-            .get(Source.SERVER)
-            .await()
+        val snapshot = retryOnceOnTransientUnavailable {
+            firestore.collection("users")
+                .whereEqualTo("administrationId", administrationId)
+                .get(Source.SERVER)
+                .await()
+        }
         return snapshot.documents.map { doc ->
             mapSnapshotToRawDoc(doc)
         }
@@ -195,25 +202,34 @@ private class FirebaseUserDirectoryFirestoreGateway(
 class UserRemoteDataSource internal constructor(
     private val gateway: UserDirectoryFirestoreGateway,
     private val provisioningGateway: SupervisorProvisioningFirestoreGateway? = gateway as? SupervisorProvisioningFirestoreGateway,
-    private val supervisorAuthProvisioner: SupervisorAuthProvisioner? = null
+    private val supervisorAuthProvisioner: SupervisorAuthProvisioner? = null,
+    private val connectivityChecker: NetworkConnectivityChecker = NetworkConnectivityChecker.AlwaysAvailable
 ) : UserDirectoryRemoteSource, SupervisorCreationRemoteSource {
 
     constructor(firestore: FirebaseFirestore) : this(
         gateway = FirebaseUserDirectoryFirestoreGateway(firestore),
-        supervisorAuthProvisioner = null
+        supervisorAuthProvisioner = null,
+        connectivityChecker = NetworkConnectivityChecker.AlwaysAvailable
     )
 
     internal constructor(
         firestore: FirebaseFirestore,
-        supervisorAuthProvisioner: SupervisorAuthProvisioner
+        supervisorAuthProvisioner: SupervisorAuthProvisioner,
+        connectivityChecker: NetworkConnectivityChecker = NetworkConnectivityChecker.AlwaysAvailable
     ) : this(
         gateway = FirebaseUserDirectoryFirestoreGateway(firestore),
-        supervisorAuthProvisioner = supervisorAuthProvisioner
+        supervisorAuthProvisioner = supervisorAuthProvisioner,
+        connectivityChecker = connectivityChecker
     )
 
-    constructor(firestore: FirebaseFirestore, context: Context) : this(
+    constructor(
+        firestore: FirebaseFirestore,
+        context: Context,
+        connectivityChecker: NetworkConnectivityChecker = AndroidNetworkConnectivityChecker(context)
+    ) : this(
         gateway = FirebaseUserDirectoryFirestoreGateway(firestore),
-        supervisorAuthProvisioner = SecondaryFirebaseSupervisorAuthProvisioner(context)
+        supervisorAuthProvisioner = SecondaryFirebaseSupervisorAuthProvisioner(context),
+        connectivityChecker = connectivityChecker
     )
 
     override suspend fun fetchCallerProfile(employeeId: String): Result<RemoteUserSnapshotData> {
@@ -221,6 +237,15 @@ class UserRemoteDataSource internal constructor(
         if (!EmployeeIdAuthMapper.isValidNormalizedId(normalizedId)) {
             return Result.failure(
                 UserDirectoryPermissionException("رقم السجل الوظيفي للجلسة الحالية غير صالح.")
+            )
+        }
+
+        if (!connectivityChecker.isNetworkAvailable()) {
+            Log.w("UserRemoteDataSource", "Offline fast-path for fetchCallerProfile; skipping Source.SERVER read")
+            return Result.failure(
+                UserDirectoryNetworkException(
+                    "تعذر الاتصال بالخادم حاليًا؛ يرجى التحقق من اتصال الإنترنت والمحاولة مجددًا."
+                )
             )
         }
 
@@ -249,6 +274,15 @@ class UserRemoteDataSource internal constructor(
         if (!EmployeeIdAuthMapper.isValidAdministrationBinding(requesterRole, normalizedAdminId)) {
             return Result.failure(
                 UserDirectoryPermissionException("معرّف الإدارة التعليمية للمستخدم الحالي غير صالح.")
+            )
+        }
+
+        if (!connectivityChecker.isNetworkAvailable()) {
+            Log.w("UserRemoteDataSource", "Offline fast-path for fetchUsers; skipping Source.SERVER read")
+            return Result.failure(
+                UserDirectoryNetworkException(
+                    "تعذر الاتصال بالخادم حاليًا؛ يرجى التحقق من اتصال الإنترنت والمحاولة مجددًا."
+                )
             )
         }
 

@@ -1,6 +1,7 @@
 package com.example.data.remote
 
 import com.example.domain.model.PlanHistory
+import com.example.domain.model.User
 import com.example.domain.model.UserRole
 import com.example.domain.repository.AuthSessionProvider
 import com.example.security.PlanValidationError
@@ -11,25 +12,35 @@ import kotlinx.coroutines.CancellationException
 
 class PlanHistoryRemoteDataSource internal constructor(
     private val gateway: PlanFirestoreGateway,
-    private val authSessionProvider: AuthSessionProvider
+    private val authSessionProvider: AuthSessionProvider,
+    private val connectivityChecker: NetworkConnectivityChecker = NetworkConnectivityChecker.AlwaysAvailable
 ) {
     constructor(
         firestore: FirebaseFirestore,
-        authSessionProvider: AuthSessionProvider
+        authSessionProvider: AuthSessionProvider,
+        connectivityChecker: NetworkConnectivityChecker = NetworkConnectivityChecker.AlwaysAvailable
     ) : this(
         gateway = FirebasePlanFirestoreGateway(firestore),
-        authSessionProvider = authSessionProvider
+        authSessionProvider = authSessionProvider,
+        connectivityChecker = connectivityChecker
     )
 
     suspend fun fetchPlanHistory(
         planIdFilter: String? = null,
-        administrationIdFilter: String? = null
+        administrationIdFilter: String? = null,
+        preVerifiedCaller: User? = null
     ): Result<List<PlanHistory>> {
         val cleanPlanId = planIdFilter?.trim()?.takeIf { it.isNotEmpty() }
         val cleanAdminId = administrationIdFilter?.trim()?.takeIf { it.isNotEmpty() && it != "ALL" }
 
+        if (!connectivityChecker.isNetworkAvailable()) {
+            return Result.failure(
+                PlanRemoteNetworkException("تعذر الاتصال بالخادم أثناء معالجة سجل تغييرات الخطط؛ يرجى التحقق من الشبكة والمحاولة مجددًا.")
+            )
+        }
+
         return try {
-            val caller = PlanFirestoreSupport.verifyCallerFromServer(authSessionProvider, gateway)
+            val caller = preVerifiedCaller ?: PlanFirestoreSupport.verifyCallerFromServer(authSessionProvider, gateway)
             val queryAdminId = when (caller.role) {
                 UserRole.GENERAL_ADMIN -> cleanAdminId
                 UserRole.ADMINISTRATION_MANAGER -> {
@@ -64,9 +75,17 @@ class PlanHistoryRemoteDataSource internal constructor(
         }
     }
 
-    suspend fun recordPlanHistory(history: PlanHistory): Result<PlanHistory> {
+    suspend fun recordPlanHistory(
+        history: PlanHistory,
+        preVerifiedCaller: User? = null
+    ): Result<PlanHistory> {
+        if (!connectivityChecker.isNetworkAvailable()) {
+            return Result.failure(
+                PlanRemoteNetworkException("تعذر الاتصال بالخادم أثناء معالجة سجل تغييرات الخطط؛ يرجى التحقق من الشبكة والمحاولة مجددًا.")
+            )
+        }
         return try {
-            val caller = PlanFirestoreSupport.verifyCallerFromServer(authSessionProvider, gateway)
+            val caller = preVerifiedCaller ?: PlanFirestoreSupport.verifyCallerFromServer(authSessionProvider, gateway)
             PlanFirestoreSupport.requireWriteAuthority(caller, history.administrationId)
 
             val validation = PlanValidator.validatePlanHistoryForCreation(history, caller.employeeId)

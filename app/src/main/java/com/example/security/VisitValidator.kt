@@ -8,6 +8,7 @@ import com.example.domain.model.UserRole
 import com.example.domain.model.Visit
 import com.example.domain.model.VisitStatus
 import com.example.domain.repository.AuthenticatedAuthSession
+import java.util.UUID
 
 enum class VisitValidationError {
     UNAUTHENTICATED,
@@ -69,6 +70,13 @@ object VisitValidator {
     )
     private val ELIGIBLE_ASSIGNMENT_STATUSES = setOf("UPCOMING", "DUE_TODAY", "OVERDUE")
     private val CLOSED_ASSIGNMENT_STATUSES = setOf("COMPLETED", "EXEMPTED")
+
+    fun generateVisitId(): String {
+        val uuidHex = UUID.randomUUID().toString().replace("-", "")
+        return "vst_$uuidHex"
+    }
+
+    fun isValidVisitId(visitId: String): Boolean = VALID_ID_REGEX.matches(visitId)
 
     fun buildGoogleMapsUrl(latitude: Double, longitude: Double): String {
         require(latitude.isFinite() && latitude in -90.0..90.0) {

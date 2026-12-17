@@ -3,6 +3,7 @@ package com.example.data.remote
 import com.example.domain.model.MonthlyPlan
 import com.example.domain.model.MonthlyPlanStatus
 import com.example.domain.model.PlanHistory
+import com.example.domain.model.User
 import com.example.domain.model.UserRole
 import com.example.domain.repository.AuthSessionProvider
 import com.example.security.PlanValidationError
@@ -13,25 +14,35 @@ import kotlinx.coroutines.CancellationException
 
 class MonthlyPlanRemoteDataSource internal constructor(
     private val gateway: PlanFirestoreGateway,
-    private val authSessionProvider: AuthSessionProvider
+    private val authSessionProvider: AuthSessionProvider,
+    private val connectivityChecker: NetworkConnectivityChecker = NetworkConnectivityChecker.AlwaysAvailable
 ) {
     constructor(
         firestore: FirebaseFirestore,
-        authSessionProvider: AuthSessionProvider
+        authSessionProvider: AuthSessionProvider,
+        connectivityChecker: NetworkConnectivityChecker = NetworkConnectivityChecker.AlwaysAvailable
     ) : this(
         gateway = FirebasePlanFirestoreGateway(firestore),
-        authSessionProvider = authSessionProvider
+        authSessionProvider = authSessionProvider,
+        connectivityChecker = connectivityChecker
     )
 
     suspend fun fetchMonthlyPlans(
         administrationIdFilter: String? = null,
-        supervisorIdFilter: String? = null
+        supervisorIdFilter: String? = null,
+        preVerifiedCaller: User? = null
     ): Result<List<MonthlyPlan>> {
         val cleanAdminFilter = administrationIdFilter?.trim()?.takeIf { it.isNotEmpty() && it != "ALL" }
         val cleanSupervisorFilter = supervisorIdFilter?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
 
+        if (!connectivityChecker.isNetworkAvailable()) {
+            return Result.failure(
+                PlanRemoteNetworkException("تعذر الاتصال بالخادم أثناء معالجة الخطط الشهرية؛ يرجى التحقق من الشبكة والمحاولة مجددًا.")
+            )
+        }
+
         return try {
-            val caller = PlanFirestoreSupport.verifyCallerFromServer(authSessionProvider, gateway)
+            val caller = preVerifiedCaller ?: PlanFirestoreSupport.verifyCallerFromServer(authSessionProvider, gateway)
             val (queryAdminId, querySupervisorId) = when (caller.role) {
                 UserRole.GENERAL_ADMIN -> cleanAdminFilter to cleanSupervisorFilter
                 UserRole.ADMINISTRATION_MANAGER -> {
@@ -73,7 +84,10 @@ class MonthlyPlanRemoteDataSource internal constructor(
         }
     }
 
-    suspend fun fetchMonthlyPlanById(planId: String): Result<MonthlyPlan?> {
+    suspend fun fetchMonthlyPlanById(
+        planId: String,
+        preVerifiedCaller: User? = null
+    ): Result<MonthlyPlan?> {
         val trimmedPlanId = planId.trim()
         if (!PlanValidator.isValidId(trimmedPlanId)) {
             return Result.failure(
@@ -84,8 +98,14 @@ class MonthlyPlanRemoteDataSource internal constructor(
             )
         }
 
+        if (!connectivityChecker.isNetworkAvailable()) {
+            return Result.failure(
+                PlanRemoteNetworkException("تعذر الاتصال بالخادم أثناء معالجة الخطة الشهرية؛ يرجى التحقق من الشبكة والمحاولة مجددًا.")
+            )
+        }
+
         return try {
-            val caller = PlanFirestoreSupport.verifyCallerFromServer(authSessionProvider, gateway)
+            val caller = preVerifiedCaller ?: PlanFirestoreSupport.verifyCallerFromServer(authSessionProvider, gateway)
             if (caller.role == UserRole.SUPERVISOR) {
                 val scopedList = gateway.listMonthlyPlanDocuments(
                     administrationId = caller.administrationId,
@@ -120,10 +140,16 @@ class MonthlyPlanRemoteDataSource internal constructor(
     suspend fun createMonthlyPlan(
         plan: MonthlyPlan,
         details: String = "إنشاء خطة شهرية جديدة",
-        historyId: String? = null
+        historyId: String? = null,
+        preVerifiedCaller: User? = null
     ): Result<MonthlyPlan> {
+        if (!connectivityChecker.isNetworkAvailable()) {
+            return Result.failure(
+                PlanRemoteNetworkException("تعذر الاتصال بالخادم أثناء معالجة الخطة الشهرية؛ يرجى التحقق من الشبكة والمحاولة مجددًا.")
+            )
+        }
         return try {
-            val caller = PlanFirestoreSupport.verifyCallerFromServer(authSessionProvider, gateway)
+            val caller = preVerifiedCaller ?: PlanFirestoreSupport.verifyCallerFromServer(authSessionProvider, gateway)
             PlanFirestoreSupport.requireWriteAuthority(caller, plan.administrationId)
 
             val planValidation = PlanValidator.validatePlanForCreation(plan, caller.employeeId)
@@ -200,10 +226,16 @@ class MonthlyPlanRemoteDataSource internal constructor(
         plan: MonthlyPlan,
         expectedVersion: Int,
         details: String = "تحديث الخطة الشهرية",
-        historyId: String? = null
+        historyId: String? = null,
+        preVerifiedCaller: User? = null
     ): Result<MonthlyPlan> {
+        if (!connectivityChecker.isNetworkAvailable()) {
+            return Result.failure(
+                PlanRemoteNetworkException("تعذر الاتصال بالخادم أثناء معالجة الخطة الشهرية؛ يرجى التحقق من الشبكة والمحاولة مجددًا.")
+            )
+        }
         return try {
-            val caller = PlanFirestoreSupport.verifyCallerFromServer(authSessionProvider, gateway)
+            val caller = preVerifiedCaller ?: PlanFirestoreSupport.verifyCallerFromServer(authSessionProvider, gateway)
             PlanFirestoreSupport.requireWriteAuthority(caller, plan.administrationId)
 
             if (expectedVersion < 1) {
@@ -313,10 +345,16 @@ class MonthlyPlanRemoteDataSource internal constructor(
         expectedVersion: Int,
         adminNotes: String? = null,
         details: String = "تغيير حالة الخطة الشهرية إلى $targetStatus",
-        historyId: String? = null
+        historyId: String? = null,
+        preVerifiedCaller: User? = null
     ): Result<MonthlyPlan> {
+        if (!connectivityChecker.isNetworkAvailable()) {
+            return Result.failure(
+                PlanRemoteNetworkException("تعذر الاتصال بالخادم أثناء معالجة الخطة الشهرية؛ يرجى التحقق من الشبكة والمحاولة مجددًا.")
+            )
+        }
         return try {
-            val caller = PlanFirestoreSupport.verifyCallerFromServer(authSessionProvider, gateway)
+            val caller = preVerifiedCaller ?: PlanFirestoreSupport.verifyCallerFromServer(authSessionProvider, gateway)
             PlanFirestoreSupport.requireWriteAuthority(caller, expectedAdministrationId)
 
             if (!PlanValidator.isValidId(planId)) {

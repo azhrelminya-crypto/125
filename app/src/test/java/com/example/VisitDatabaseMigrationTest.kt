@@ -215,7 +215,11 @@ class VisitDatabaseMigrationTest {
         createV1DatabaseWithLegacyVisits()
 
         val db = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
-            .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3)
+            .addMigrations(
+                AppDatabase.MIGRATION_1_2,
+                AppDatabase.MIGRATION_2_3,
+                AppDatabase.MIGRATION_3_4
+            )
             .allowMainThreadQueries()
             .build()
         migratedDb = db
@@ -389,5 +393,225 @@ class VisitDatabaseMigrationTest {
         assertEquals(VisitStatus.SUBMITTED, loadedNew.status)
         assertEquals(false, loadedNew.isExempted)
         assertEquals(now - 500L, loadedNew.createdAt)
+    }
+
+    @Test
+    fun migration3To4_preservesAllExistingVisitsAndSyncQueueRowsWithoutDataLoss() = runBlocking {
+        val v3DbName = "test_supervision_v3_to_v4.db"
+        context.deleteDatabase(v3DbName)
+        var v3MigratedDb: AppDatabase? = null
+        try {
+            val config = SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(v3DbName)
+                .callback(object : SupportSQLiteOpenHelper.Callback(3) {
+                    override fun onCreate(db: SupportSQLiteDatabase) {
+                        db.execSQL(
+                            """
+                            CREATE TABLE IF NOT EXISTS `users` (
+                                `employeeId` TEXT NOT NULL,
+                                `uid` TEXT NOT NULL,
+                                `fullName` TEXT NOT NULL,
+                                `role` TEXT NOT NULL,
+                                `administrationId` TEXT NOT NULL,
+                                `specialization` TEXT,
+                                `phone` TEXT,
+                                `internalEmail` TEXT NOT NULL,
+                                `isActive` INTEGER NOT NULL,
+                                `isApproved` INTEGER NOT NULL,
+                                `createdAt` INTEGER NOT NULL,
+                                PRIMARY KEY(`employeeId`)
+                            )
+                            """.trimIndent()
+                        )
+                        db.execSQL(
+                            """
+                            CREATE TABLE IF NOT EXISTS `administrations` (
+                                `administrationId` TEXT NOT NULL,
+                                `name` TEXT NOT NULL,
+                                `managerName` TEXT NOT NULL,
+                                `contactInfo` TEXT NOT NULL,
+                                `isActive` INTEGER NOT NULL,
+                                PRIMARY KEY(`administrationId`)
+                            )
+                            """.trimIndent()
+                        )
+                        db.execSQL(
+                            """
+                            CREATE TABLE IF NOT EXISTS `schools` (
+                                `schoolId` TEXT NOT NULL,
+                                `name` TEXT NOT NULL,
+                                `type` TEXT NOT NULL,
+                                `administrationId` TEXT NOT NULL,
+                                `address` TEXT NOT NULL,
+                                `latitude` REAL NOT NULL,
+                                `longitude` REAL NOT NULL,
+                                `isActive` INTEGER NOT NULL,
+                                PRIMARY KEY(`schoolId`)
+                            )
+                            """.trimIndent()
+                        )
+                        db.execSQL(
+                            """
+                            CREATE TABLE IF NOT EXISTS `monthly_plans` (
+                                `planId` TEXT NOT NULL,
+                                `month` INTEGER NOT NULL,
+                                `year` INTEGER NOT NULL,
+                                `administrationId` TEXT NOT NULL,
+                                `supervisorId` TEXT NOT NULL,
+                                `status` TEXT NOT NULL,
+                                `version` INTEGER NOT NULL,
+                                `adminNotes` TEXT,
+                                `createdBy` TEXT,
+                                `createdAt` INTEGER,
+                                `updatedAt` INTEGER,
+                                PRIMARY KEY(`planId`)
+                            )
+                            """.trimIndent()
+                        )
+                        db.execSQL(
+                            """
+                            CREATE TABLE IF NOT EXISTS `plan_assignments` (
+                                `assignmentId` TEXT NOT NULL,
+                                `planId` TEXT NOT NULL,
+                                `administrationId` TEXT,
+                                `supervisorId` TEXT,
+                                `schoolId` TEXT NOT NULL,
+                                `targetDate` INTEGER NOT NULL,
+                                `status` TEXT NOT NULL,
+                                `version` INTEGER,
+                                `completedVisitId` TEXT,
+                                `updatedAt` INTEGER,
+                                PRIMARY KEY(`assignmentId`)
+                            )
+                            """.trimIndent()
+                        )
+                        db.execSQL(
+                            """
+                            CREATE TABLE IF NOT EXISTS `plan_history` (
+                                `historyId` TEXT NOT NULL,
+                                `planId` TEXT NOT NULL,
+                                `administrationId` TEXT NOT NULL,
+                                `action` TEXT NOT NULL,
+                                `performedBy` TEXT NOT NULL,
+                                `details` TEXT NOT NULL,
+                                `createdAt` INTEGER NOT NULL,
+                                PRIMARY KEY(`historyId`)
+                            )
+                            """.trimIndent()
+                        )
+                        db.execSQL(
+                            """
+                            CREATE TABLE IF NOT EXISTS `visits` (
+                                `visitId` TEXT NOT NULL,
+                                `uid` TEXT,
+                                `employeeId` TEXT NOT NULL,
+                                `supervisorName` TEXT NOT NULL,
+                                `administrationId` TEXT NOT NULL,
+                                `schoolId` TEXT NOT NULL,
+                                `schoolName` TEXT NOT NULL,
+                                `planId` TEXT NOT NULL,
+                                `assignmentId` TEXT,
+                                `visitDate` INTEGER NOT NULL,
+                                `latitude` REAL NOT NULL,
+                                `longitude` REAL NOT NULL,
+                                `gpsAccuracyMeters` REAL NOT NULL,
+                                `googleMapsUrl` TEXT NOT NULL,
+                                `notes` TEXT NOT NULL,
+                                `status` TEXT,
+                                `isExempted` INTEGER,
+                                `createdAt` INTEGER,
+                                `syncStatus` TEXT NOT NULL,
+                                PRIMARY KEY(`visitId`)
+                            )
+                            """.trimIndent()
+                        )
+                        db.execSQL(
+                            """
+                            CREATE TABLE IF NOT EXISTS `sync_queue` (
+                                `queueId` TEXT NOT NULL,
+                                `operationType` TEXT NOT NULL,
+                                `entityType` TEXT NOT NULL,
+                                `payloadJson` TEXT NOT NULL,
+                                `retryCount` INTEGER NOT NULL,
+                                `createdAt` INTEGER NOT NULL,
+                                PRIMARY KEY(`queueId`)
+                            )
+                            """.trimIndent()
+                        )
+                        db.execSQL(
+                            """
+                            INSERT INTO `visits` (
+                                visitId, uid, employeeId, supervisorName, administrationId, schoolId, schoolName,
+                                planId, assignmentId, visitDate, latitude, longitude, gpsAccuracyMeters, googleMapsUrl,
+                                notes, status, isExempted, createdAt, syncStatus
+                            ) VALUES (
+                                'v3_local_visit', 'uid_sup_1', 'sup001', 'موجه أ', 'admin_1', 'sch_1', 'مدرسة النور',
+                                'plan_1', 'asg_1', 1775000000000, 30.05, 31.24, 5.0,
+                                'https://maps.google.com/?q=30.05,31.24', 'زيارة قبل الترقية إلى 4', 'SUBMITTED', 0, 1775000001000, 'LOCAL_ONLY'
+                            )
+                            """.trimIndent()
+                        )
+                        db.execSQL(
+                            """
+                            INSERT INTO `visits` (
+                                visitId, uid, employeeId, supervisorName, administrationId, schoolId, schoolName,
+                                planId, assignmentId, visitDate, latitude, longitude, gpsAccuracyMeters, googleMapsUrl,
+                                notes, status, isExempted, createdAt, syncStatus
+                            ) VALUES (
+                                'v3_synced_visit', 'uid_sup_1', 'sup001', 'موجه أ', 'admin_1', 'sch_2', 'مدرسة الأمل',
+                                'plan_1', 'asg_2', 1774000000000, 30.06, 31.25, 4.5,
+                                'https://maps.google.com/?q=30.06,31.25', 'زيارة متزامنة قبل الترقية', 'SUBMITTED', 0, 1774000001000, 'SYNCED'
+                            )
+                            """.trimIndent()
+                        )
+                        db.execSQL(
+                            """
+                            INSERT INTO `sync_queue` (
+                                queueId, operationType, entityType, payloadJson, retryCount, createdAt
+                            ) VALUES (
+                                'v3_queue_1', 'CREATE_VISIT', 'VISIT', '{"visitId":"v3_local_visit"}', 2, 1775000002000
+                            )
+                            """.trimIndent()
+                        )
+                    }
+
+                    override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                })
+                .build()
+
+            FrameworkSQLiteOpenHelperFactory().create(config).use { helper ->
+                helper.writableDatabase.use { assertEquals(3, it.version) }
+            }
+
+            val db = Room.databaseBuilder(context, AppDatabase::class.java, v3DbName)
+                .addMigrations(
+                    AppDatabase.MIGRATION_1_2,
+                    AppDatabase.MIGRATION_2_3,
+                    AppDatabase.MIGRATION_3_4
+                )
+                .allowMainThreadQueries()
+                .build()
+            v3MigratedDb = db
+
+            assertEquals(4, db.openHelper.readableDatabase.version)
+
+            val unsynced = db.supervisionDao().getUnsyncedVisits()
+            assertEquals(listOf("v3_local_visit"), unsynced.map { it.visitId })
+            assertEquals(VisitSyncStatus.LOCAL_ONLY, unsynced.first().syncStatus)
+
+            val synced = db.supervisionDao().getVisitById("v3_synced_visit")
+            assertNotNull(synced)
+            assertEquals(VisitSyncStatus.SYNCED, synced!!.syncStatus)
+
+            val migratedQueue = db.supervisionDao().getSyncQueue()
+            assertEquals(1, migratedQueue.size)
+            assertEquals("v3_queue_1", migratedQueue.first().queueId)
+            assertEquals(2, migratedQueue.first().retryCount)
+            assertEquals("PENDING", migratedQueue.first().status)
+            assertNull(migratedQueue.first().lastError)
+        } finally {
+            v3MigratedDb?.close()
+            context.deleteDatabase(v3DbName)
+        }
     }
 }

@@ -88,7 +88,8 @@ internal class AuthSdkOperationCoordinator(
     private val authClient: AuthBackendClient,
     private val sessionTracker: AuthSessionTracker,
     ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val authCallWaitTimeoutMillis: Long? = DEFAULT_AUTH_CALL_WAIT_TIMEOUT_MILLIS
+    private val authCallWaitTimeoutMillis: Long? = DEFAULT_AUTH_CALL_WAIT_TIMEOUT_MILLIS,
+    private val connectivityChecker: NetworkConnectivityChecker = NetworkConnectivityChecker.AlwaysAvailable
 ) : AutoCloseable {
 
     // Lock #1 in coordinator: serializes FirebaseAuth SDK mutations only (signIn / signOut / cleanup).
@@ -287,6 +288,9 @@ internal class AuthSdkOperationCoordinator(
         derivedEmail: String,
         password: String
     ): BackendSignInResult {
+        if (!connectivityChecker.isNetworkAvailable()) {
+            return BackendSignInResult.Failure(CoordinatorSignInResult.NetworkUnavailable)
+        }
         return try {
             val user = authClient.signInWithEmailAndPassword(derivedEmail, password)
             BackendSignInResult.Success(user)
@@ -296,8 +300,13 @@ internal class AuthSdkOperationCoordinator(
             BackendSignInResult.Failure(CoordinatorSignInResult.InvalidCredentials(isInvalidUser = false))
         } catch (_: FirebaseNetworkException) {
             BackendSignInResult.Failure(CoordinatorSignInResult.NetworkUnavailable)
-        } catch (_: Throwable) {
-            BackendSignInResult.Failure(CoordinatorSignInResult.UnknownError)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            if (t.hasNetworkFailureInCauseChain()) {
+                BackendSignInResult.Failure(CoordinatorSignInResult.NetworkUnavailable)
+            } else {
+                BackendSignInResult.Failure(CoordinatorSignInResult.UnknownError)
+            }
         }
     }
 

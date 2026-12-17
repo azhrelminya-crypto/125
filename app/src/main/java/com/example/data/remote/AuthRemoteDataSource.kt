@@ -1,5 +1,6 @@
 package com.example.data.remote
 
+import android.util.Log
 import com.example.domain.model.AuthFailureReason
 import com.example.domain.model.AuthOutcome
 import com.example.domain.model.AuthVerificationState
@@ -64,10 +65,12 @@ private class FirestoreServerProfileSource(
     private val db: FirebaseFirestore
 ) : UserProfileServerSource {
     override suspend fun fetchUserProfileFromServer(employeeId: String): RemoteUserSnapshotData {
-        val snapshot = db.collection("users")
-            .document(employeeId)
-            .get(Source.SERVER)
-            .await()
+        val snapshot = retryOnceOnTransientUnavailable {
+            db.collection("users")
+                .document(employeeId)
+                .get(Source.SERVER)
+                .await()
+        }
 
         return RemoteUserSnapshotData(
             exists = snapshot.exists(),
@@ -90,22 +93,26 @@ private class FirestoreServerProfileSource(
 class AuthRemoteDataSource internal constructor(
     private val profileSource: UserProfileServerSource,
     private val sessionTracker: AuthSessionTracker,
-    private val coordinator: AuthSdkOperationCoordinator
+    private val coordinator: AuthSdkOperationCoordinator,
+    private val connectivityChecker: NetworkConnectivityChecker = NetworkConnectivityChecker.AlwaysAvailable
 ) : AuthRemoteGateway {
 
     internal constructor(
         authClient: AuthBackendClient,
         profileSource: UserProfileServerSource,
         sessionTracker: AuthSessionTracker,
-        authCallWaitTimeoutMillis: Long? = 20_000L
+        authCallWaitTimeoutMillis: Long? = 20_000L,
+        connectivityChecker: NetworkConnectivityChecker = NetworkConnectivityChecker.AlwaysAvailable
     ) : this(
         profileSource = profileSource,
         sessionTracker = sessionTracker,
         coordinator = AuthSdkOperationCoordinator(
             authClient = authClient,
             sessionTracker = sessionTracker,
-            authCallWaitTimeoutMillis = authCallWaitTimeoutMillis
-        )
+            authCallWaitTimeoutMillis = authCallWaitTimeoutMillis,
+            connectivityChecker = connectivityChecker
+        ),
+        connectivityChecker = connectivityChecker
     )
 
     internal constructor(
@@ -115,11 +122,13 @@ class AuthRemoteDataSource internal constructor(
         coordinator: AuthSdkOperationCoordinator = AuthSdkOperationCoordinator(
             authClient = FirebaseAuthBackendClient(auth),
             sessionTracker = sessionTracker
-        )
+        ),
+        connectivityChecker: NetworkConnectivityChecker = NetworkConnectivityChecker.AlwaysAvailable
     ) : this(
         profileSource = FirestoreServerProfileSource(db),
         sessionTracker = sessionTracker,
-        coordinator = coordinator
+        coordinator = coordinator,
+        connectivityChecker = connectivityChecker
     )
 
     internal val sessionTrackerRef: AuthSessionTracker
@@ -301,6 +310,22 @@ class AuthRemoteDataSource internal constructor(
         onServerVerifiedBeforeCommit: (suspend (VerifiedSessionCommitHandle) -> AuthOutcome)? = null
     ): AuthOutcome {
         val docPath = "users/$normalizedEmployeeId"
+        if (!connectivityChecker.isNetworkAvailable()) {
+            Log.w("AuthRemoteDataSource", "Offline fast-path during user profile verification; skipping Source.SERVER read")
+            return handleVerificationError(
+                authUid = authUid,
+                derivedEmail = derivedEmail,
+                expectedSessionEpoch = expectedSessionEpoch,
+                expectedLoginTicket = expectedLoginTicket,
+                expectedOperationSeq = expectedOperationSeq,
+                signOutOnTransientError = signOutOnTransientError,
+                failureForOwnedSession = AuthOutcome.Failure(
+                    reason = AuthFailureReason.NETWORK_UNAVAILABLE,
+                    message = "تعذر التحقق من الملف الوظيفي لعدم توفر الاتصال بالخادم."
+                ),
+                forceSignOut = false
+            )
+        }
         return try {
             val data = profileSource.fetchUserProfileFromServer(normalizedEmployeeId)
             currentCoroutineContext().ensureActive()

@@ -276,7 +276,11 @@ class MonthlyPlanRoomAndMigrationTest {
         createV2DatabaseWithExistingData()
 
         val db = Room.databaseBuilder(context, AppDatabase::class.java, migrationDbName)
-            .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3)
+            .addMigrations(
+                AppDatabase.MIGRATION_1_2,
+                AppDatabase.MIGRATION_2_3,
+                AppDatabase.MIGRATION_3_4
+            )
             .allowMainThreadQueries()
             .setQueryExecutor { it.run() }
             .setTransactionExecutor { it.run() }
@@ -284,7 +288,7 @@ class MonthlyPlanRoomAndMigrationTest {
         fileDb = db
 
         val sqliteDb = db.openHelper.readableDatabase
-        assertEquals(3, sqliteDb.version)
+        assertEquals(4, sqliteDb.version)
 
         sqliteDb.query("SELECT name FROM sqlite_master WHERE type='table' AND name='plan_history'").use { cursor ->
             assertTrue("plan_history table must exist after MIGRATION_2_3", cursor.moveToFirst())

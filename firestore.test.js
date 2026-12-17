@@ -2614,6 +2614,78 @@ test("Audit 51: Reject changing administrationId in plan_assignments during atom
   }
 });
 
+test("Audit 52: Scoped visits list queries with Source.SERVER across roles (SUPERVISOR, ADMINISTRATION_MANAGER, GENERAL_ADMIN)", async () => {
+  await seedBaseFixtures();
+  const ts = new Date();
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("visits").doc("visit_sup_a1").set({
+      visitId: "visit_sup_a1",
+      uid: SUP_A_UID,
+      employeeId: SUP_A_EMP,
+      supervisorName: "موجه أول",
+      administrationId: "admin_a",
+      schoolId: "school_a1",
+      schoolName: "مدرسة النيل الابتدائية",
+      planId: "plan_a1",
+      assignmentId: "assign_a1",
+      visitDate: Date.now(),
+      latitude: 30.0444,
+      longitude: 31.2357,
+      gpsAccuracyMeters: 5.0,
+      googleMapsUrl: "https://maps.google.com/?q=30.0444,31.2357",
+      notes: "زيارة ناجحة",
+      status: "SUBMITTED",
+      isExempted: false,
+      createdAt: ts,
+    });
+  });
+
+  const supADb = testEnv.authenticatedContext(SUP_A_UID, { email: SUP_A_EMAIL }).firestore();
+  const supBDb = testEnv.authenticatedContext(SUP_B_UID, { email: SUP_B_EMAIL }).firestore();
+  const supOtherDb = testEnv.authenticatedContext(SUP_OTHER_UID, { email: SUP_OTHER_EMAIL }).firestore();
+  const mgrADb = testEnv.authenticatedContext(MGR_A_UID, { email: MGR_A_EMAIL }).firestore();
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID, { email: ADMIN_EMAIL }).firestore();
+
+  await assertSucceeds(
+    supADb.collection("visits")
+      .where("administrationId", "==", "admin_a")
+      .where("employeeId", "==", SUP_A_EMP)
+      .where("visitId", "==", "visit_sup_a1")
+      .get({ source: "server" })
+  );
+
+  await assertFails(
+    supBDb.collection("visits")
+      .where("administrationId", "==", "admin_a")
+      .where("employeeId", "==", SUP_A_EMP)
+      .where("visitId", "==", "visit_sup_a1")
+      .get({ source: "server" })
+  );
+
+  await assertFails(
+    supOtherDb.collection("visits")
+      .where("administrationId", "==", "admin_a")
+      .where("employeeId", "==", SUP_A_EMP)
+      .where("visitId", "==", "visit_sup_a1")
+      .get({ source: "server" })
+  );
+
+  await assertSucceeds(
+    mgrADb.collection("visits")
+      .where("administrationId", "==", "admin_a")
+      .where("visitId", "==", "visit_sup_a1")
+      .get({ source: "server" })
+  );
+
+  await assertSucceeds(
+    adminDb.collection("visits")
+      .where("visitId", "==", "visit_sup_a1")
+      .get({ source: "server" })
+  );
+});
+
 
 
 

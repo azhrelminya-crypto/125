@@ -7,6 +7,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.room.Room
 import com.example.data.local.AdministrationEntity
 import com.example.data.local.AppDatabase
+import com.example.data.remote.NetworkConnectivityChecker
 import com.example.data.remote.RemoteSchoolServerMetadata
 import com.example.data.remote.SchoolFirestoreGateway
 import com.example.data.remote.SchoolRemoteDataSource
@@ -305,6 +306,47 @@ class SchoolsManagementTest {
         assertTrue(ex is SchoolRemoteNetworkException)
         assertEquals("UNAVAILABLE", (ex as SchoolRemoteNetworkException).firebaseCode)
         assertEquals("admin_cairo", failingGateway.lastListFilter)
+    }
+
+    @Test
+    fun testSchoolRemoteOfflineFastPathUsesNonEmptyCacheAndFailsCleanlyWhenEmpty() = runBlocking {
+        var listCalls = 0
+        var cachedResult = listOf(
+            School("sch_cached_1", "مدرسة محفوظة", "SCHOOL", "abokorkas01", "", 28.0, 30.8, true)
+        )
+        val offlineGateway = object : SchoolFirestoreGateway {
+            override suspend fun getCallerProfileDocument(employeeId: String) = validAdminProfile("uid_admin", "admin01")
+            override suspend fun listSchools(administrationIdFilter: String?): List<School> {
+                listCalls++
+                error("Should not hit Source.SERVER while offline")
+            }
+            override suspend fun listCachedSchools(administrationIdFilter: String?): List<School> = cachedResult
+            override suspend fun administrationExists(administrationId: String) = true
+            override suspend fun schoolExistsByQuery(schoolId: String, administrationIdFilter: String?) = false
+            override suspend fun getSchoolMetadata(schoolId: String) = RemoteSchoolServerMetadata(false, null, null, false)
+            override suspend fun createSchool(school: School) {}
+            override suspend fun updateSchool(school: School) {}
+        }
+
+        val remoteOffline = SchoolRemoteDataSource(
+            gateway = offlineGateway,
+            authSessionProvider = testAuthSessionProvider,
+            connectivityChecker = NetworkConnectivityChecker { false }
+        )
+
+        val cachedSuccess = remoteOffline.fetchSchools("abokorkas01")
+        assertTrue(cachedSuccess.isSuccess)
+        assertEquals(1, cachedSuccess.getOrNull()?.size)
+        assertEquals("sch_cached_1", cachedSuccess.getOrNull()?.first()?.schoolId)
+        assertEquals(0, listCalls)
+
+        cachedResult = emptyList()
+        val emptyOfflineFail = remoteOffline.fetchSchools("abokorkas01")
+        assertTrue(emptyOfflineFail.isFailure)
+        val ex = emptyOfflineFail.exceptionOrNull()
+        assertTrue(ex is SchoolRemoteNetworkException)
+        assertEquals("UNAVAILABLE", (ex as SchoolRemoteNetworkException).firebaseCode)
+        assertEquals(0, listCalls)
     }
 
     @Test

@@ -6,6 +6,7 @@ import com.example.R
 import com.example.data.local.AppDatabase
 import com.example.data.local.AuthPreferences
 import com.example.data.remote.AdministrationRemoteDataSource
+import com.example.data.remote.AndroidNetworkConnectivityChecker
 import com.example.data.remote.AuthBackendClient
 import com.example.data.remote.AuthRemoteDataSource
 import com.example.data.remote.AuthSdkOperationCoordinator
@@ -14,6 +15,7 @@ import com.example.data.remote.AuthStateListenable
 import com.example.data.remote.FirebaseAuthBackendClient
 import com.example.data.remote.FirebaseAuthSessionProvider
 import com.example.data.remote.MonthlyPlanRemoteDataSource
+import com.example.data.remote.NetworkConnectivityChecker
 import com.example.data.remote.PlanAssignmentRemoteDataSource
 import com.example.data.remote.PlanHistoryRemoteDataSource
 import com.example.data.remote.SchoolRemoteDataSource
@@ -57,11 +59,20 @@ import com.example.domain.usecase.RefreshUsersUseCase
 import com.example.domain.usecase.SaveAdministrationUseCase
 import com.example.domain.usecase.SaveSchoolUseCase
 import com.example.domain.usecase.SignOutUseCase
+import com.example.domain.usecase.GetVisitsUseCase
+import com.example.domain.usecase.SaveVisitUseCase
 import com.example.domain.usecase.UpdateMonthlyPlanUseCase
 import com.example.domain.usecase.UpdatePlanAssignmentUseCase
 import com.example.domain.usecase.VerifySessionUseCase
+import com.example.domain.usecase.SyncVisitsUseCase
+import com.example.domain.usecase.RetryVisitSyncUseCase
+import com.example.data.remote.VisitRemoteDataSource
+import com.example.data.repository.VisitSyncEngine
+import com.example.service.DefaultLocationService
+import com.example.service.LocationService
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.tasks.await
 
 class AppContainer internal constructor(
     context: Context,
@@ -75,7 +86,9 @@ class AppContainer internal constructor(
     private val customMonthlyPlanRemoteDataSource: MonthlyPlanRemoteDataSource? = null,
     private val customPlanAssignmentRemoteDataSource: PlanAssignmentRemoteDataSource? = null,
     private val customPlanHistoryRemoteDataSource: PlanHistoryRemoteDataSource? = null,
-    private val customSupervisorAuthProvisioner: SupervisorAuthProvisioner? = null
+    private val customSupervisorAuthProvisioner: SupervisorAuthProvisioner? = null,
+    private val customLocationService: LocationService? = null,
+    private val customConnectivityChecker: NetworkConnectivityChecker? = null
 ) {
     constructor(context: Context) : this(
         context = context,
@@ -89,7 +102,9 @@ class AppContainer internal constructor(
         customMonthlyPlanRemoteDataSource = null,
         customPlanAssignmentRemoteDataSource = null,
         customPlanHistoryRemoteDataSource = null,
-        customSupervisorAuthProvisioner = null
+        customSupervisorAuthProvisioner = null,
+        customLocationService = null,
+        customConnectivityChecker = null
     )
 
     private val appContext = context.applicationContext
@@ -100,7 +115,11 @@ class AppContainer internal constructor(
             AppDatabase::class.java,
             "supervision_db"
         )
-            .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3)
+            .addMigrations(
+                AppDatabase.MIGRATION_1_2,
+                AppDatabase.MIGRATION_2_3,
+                AppDatabase.MIGRATION_3_4
+            )
             .build()
     }
 
@@ -140,11 +159,20 @@ class AppContainer internal constructor(
         }
     }
 
+    private val connectivityChecker: NetworkConnectivityChecker by lazy {
+        customConnectivityChecker ?: if (customAuthBackendClient != null || customProfileServerSource != null) {
+            NetworkConnectivityChecker.AlwaysAvailable
+        } else {
+            AndroidNetworkConnectivityChecker(appContext)
+        }
+    }
+
     private val authSdkCoordinatorLazy = lazy {
         val client = customAuthBackendClient ?: FirebaseAuthBackendClient(firebaseAuth)
         AuthSdkOperationCoordinator(
             authClient = client,
-            sessionTracker = sessionTracker
+            sessionTracker = sessionTracker,
+            connectivityChecker = connectivityChecker
         )
     }
 
@@ -155,50 +183,62 @@ class AppContainer internal constructor(
             AuthRemoteDataSource(
                 profileSource = customProfileServerSource,
                 sessionTracker = sessionTracker,
-                coordinator = authSdkCoordinator
+                coordinator = authSdkCoordinator,
+                connectivityChecker = connectivityChecker
             )
         } else {
             AuthRemoteDataSource(
                 auth = firebaseAuth,
                 db = firestore,
                 sessionTracker = sessionTracker,
-                coordinator = authSdkCoordinator
+                coordinator = authSdkCoordinator,
+                connectivityChecker = connectivityChecker
             )
         }
     }
 
     private val administrationRemoteDataSource: AdministrationRemoteDataSource by lazy {
-        customAdministrationRemoteDataSource ?: AdministrationRemoteDataSource(firestore)
+        customAdministrationRemoteDataSource ?: AdministrationRemoteDataSource(
+            firestore = firestore,
+            connectivityChecker = connectivityChecker
+        )
     }
 
     private val schoolRemoteDataSource: SchoolRemoteDataSource by lazy {
-        customSchoolRemoteDataSource ?: SchoolRemoteDataSource(firestore, authSessionProvider)
+        customSchoolRemoteDataSource ?: SchoolRemoteDataSource(
+            firestore = firestore,
+            authSessionProvider = authSessionProvider,
+            connectivityChecker = connectivityChecker
+        )
     }
 
     private val userRemoteDataSource: UserDirectoryRemoteSource by lazy {
         customUserRemoteDataSource ?: customSupervisorAuthProvisioner?.let { provisioner ->
-            UserRemoteDataSource(firestore, provisioner)
-        } ?: UserRemoteDataSource(firestore, appContext)
+            UserRemoteDataSource(firestore, provisioner, connectivityChecker)
+        } ?: UserRemoteDataSource(firestore, appContext, connectivityChecker)
     }
 
     private val monthlyPlanRemoteDataSource: MonthlyPlanRemoteDataSource by lazy {
         customMonthlyPlanRemoteDataSource ?: MonthlyPlanRemoteDataSource(
             firestore = firestore,
-            authSessionProvider = authSessionProvider
+            authSessionProvider = authSessionProvider,
+            connectivityChecker = connectivityChecker
         )
     }
 
     private val planAssignmentRemoteDataSource: PlanAssignmentRemoteDataSource by lazy {
         customPlanAssignmentRemoteDataSource ?: PlanAssignmentRemoteDataSource(
             firestore = firestore,
-            authSessionProvider = authSessionProvider
+            authSessionProvider = authSessionProvider,
+            connectivityChecker = connectivityChecker
         )
     }
 
     private val planHistoryRemoteDataSource: PlanHistoryRemoteDataSource by lazy {
         customPlanHistoryRemoteDataSource ?: PlanHistoryRemoteDataSource(
             firestore = firestore,
-            authSessionProvider = authSessionProvider
+            authSessionProvider = authSessionProvider,
+            connectivityChecker = connectivityChecker
         )
     }
 
@@ -258,9 +298,17 @@ class AppContainer internal constructor(
         )
     }
 
+    val visitSyncScheduler: com.example.data.sync.VisitSyncScheduler by lazy {
+        com.example.data.sync.WorkManagerVisitSyncScheduler(appContext)
+    }
+
     val loginUseCase: LoginUseCase by lazy { LoginUseCase(authRepository) }
     val verifySessionUseCase: VerifySessionUseCase by lazy { VerifySessionUseCase(authRepository) }
-    val signOutUseCase: SignOutUseCase by lazy { SignOutUseCase(authRepository) }
+    val signOutUseCase: SignOutUseCase by lazy {
+        SignOutUseCase(authRepository) {
+            visitSyncScheduler.cancelSync()
+        }
+    }
     val getAdministrationsUseCase: GetAdministrationsUseCase by lazy { GetAdministrationsUseCase(supervisionRepository) }
     val refreshAdministrationsUseCase: RefreshAdministrationsUseCase by lazy { RefreshAdministrationsUseCase(supervisionRepository) }
     val saveAdministrationUseCase: SaveAdministrationUseCase by lazy { SaveAdministrationUseCase(supervisionRepository) }
@@ -270,6 +318,11 @@ class AppContainer internal constructor(
     val getUsersUseCase: GetUsersUseCase by lazy { GetUsersUseCase(userRepository) }
     val refreshUsersUseCase: RefreshUsersUseCase by lazy { RefreshUsersUseCase(userRepository) }
     val createSupervisorUseCase: CreateSupervisorUseCase by lazy { CreateSupervisorUseCase(userRepository) }
+    val getVisitsUseCase: GetVisitsUseCase by lazy { GetVisitsUseCase(supervisionRepository) }
+    val saveVisitUseCase: SaveVisitUseCase by lazy { SaveVisitUseCase(supervisionRepository) }
+    val locationService: LocationService by lazy {
+        customLocationService ?: DefaultLocationService(appContext)
+    }
 
     val observeMonthlyPlansUseCase: ObserveMonthlyPlansUseCase by lazy {
         ObserveMonthlyPlansUseCase(monthlyPlanRepository)
@@ -312,6 +365,36 @@ class AppContainer internal constructor(
     }
     val refreshPlanHistoryUseCase: RefreshPlanHistoryUseCase by lazy {
         RefreshPlanHistoryUseCase(planHistoryRepository)
+    }
+
+    val visitRemoteDataSource: VisitRemoteDataSource by lazy {
+        VisitRemoteDataSource(
+            firestore = firestore,
+            tokenTimeProvider = {
+                val user = firebaseAuth.currentUser ?: return@VisitRemoteDataSource null
+                val res = user.getIdToken(true).await()
+                if (res.issuedAtTimestamp > 0L) res.issuedAtTimestamp * 1000L else null
+            },
+            connectivityChecker = connectivityChecker
+        )
+    }
+
+    val visitSyncEngine: VisitSyncEngine by lazy {
+        VisitSyncEngine(
+            supervisionDao = database.supervisionDao(),
+            visitRemoteDataSource = visitRemoteDataSource,
+            authRemoteGateway = authRemoteDataSource,
+            authSessionProvider = authSessionProvider,
+            userRepository = userRepository
+        )
+    }
+
+    val syncVisitsUseCase: SyncVisitsUseCase by lazy {
+        SyncVisitsUseCase(visitSyncEngine)
+    }
+
+    val retryVisitSyncUseCase: RetryVisitSyncUseCase by lazy {
+        RetryVisitSyncUseCase(supervisionRepository)
     }
 
     fun dispose() {

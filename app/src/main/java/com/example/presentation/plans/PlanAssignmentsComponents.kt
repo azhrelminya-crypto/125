@@ -51,7 +51,8 @@ fun PlanAssignmentsView(
     onEditStatusChange: (String) -> Unit,
     onSubmitEdit: () -> Unit,
     onClearMessages: () -> Unit,
-    onRetryLoadSchools: () -> Unit = {}
+    onRetryLoadSchools: () -> Unit = {},
+    onDismissAssignmentDetail: () -> Unit = {}
 ) {
     BackHandler(onBack = onBackClick)
 
@@ -283,7 +284,7 @@ fun PlanAssignmentsView(
             assignment = uiState.selectedAssignmentForDetail,
             school = uiState.availableSchools.firstOrNull { it.schoolId == uiState.selectedAssignmentForDetail.schoolId },
             dateFormat = dateFormat,
-            onDismiss = { onAssignmentClick(uiState.selectedAssignmentForDetail) }
+            onDismiss = onDismissAssignmentDetail
         )
     }
 }
@@ -433,7 +434,10 @@ fun AssignmentDetailsDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("assignment_details_close_btn")
+            ) {
                 Text("إغلاق")
             }
         }
@@ -815,6 +819,40 @@ private fun SchoolsDiagnosticSection(
                     Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("إعادة تحميل المدارس")
+                }
+            }
+        }
+    } else if (uiState.schoolsOfflineNotice != null) {
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("create_assignment_schools_offline_notice")
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = uiState.schoolsOfflineNotice,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                OutlinedButton(
+                    onClick = onRetryLoadSchools,
+                    enabled = !uiState.isSchoolsLoading,
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("create_assignment_retry_schools_btn")
+                ) {
+                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("تحديث")
                 }
             }
         }

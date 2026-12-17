@@ -55,15 +55,33 @@ internal interface UserDao {
 }
 
 @Dao
-internal interface SupervisionDao {
+interface SupervisionDao {
     @Query("SELECT * FROM visits ORDER BY visitDate DESC")
     fun getAllVisits(): Flow<List<VisitEntity>>
 
     @Query("SELECT * FROM visits WHERE visitId = :visitId LIMIT 1")
     suspend fun getVisitById(visitId: String): VisitEntity?
 
+    @Query("SELECT * FROM visits WHERE syncStatus != 'SYNCED' ORDER BY COALESCE(createdAt, visitDate) ASC, visitId ASC")
+    suspend fun getUnsyncedVisits(): List<VisitEntity>
+
+    @Query("SELECT * FROM visits WHERE syncStatus != 'SYNCED' ORDER BY COALESCE(createdAt, visitDate) ASC, visitId ASC")
+    fun observeUnsyncedVisits(): Flow<List<VisitEntity>>
+
+    @Query("UPDATE visits SET syncStatus = :syncStatus WHERE visitId = :visitId")
+    suspend fun updateVisitSyncStatus(visitId: String, syncStatus: String): Int
+
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertVisit(visit: VisitEntity)
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertSyncQueueAbort(item: SyncQueueEntity)
+
+    @Transaction
+    suspend fun insertVisitWithSyncQueue(visit: VisitEntity, queueItem: SyncQueueEntity) {
+        insertVisit(visit)
+        insertSyncQueueAbort(queueItem)
+    }
 
     @Query("SELECT * FROM administrations")
     fun getAdministrations(): Flow<List<AdministrationEntity>>
@@ -92,8 +110,129 @@ internal interface SupervisionDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMonthlyPlan(plan: MonthlyPlanEntity)
 
-    @Query("SELECT * FROM sync_queue")
+    @Query("SELECT * FROM sync_queue ORDER BY createdAt ASC, queueId ASC")
     suspend fun getSyncQueue(): List<SyncQueueEntity>
+
+    @Query("SELECT * FROM sync_queue WHERE entityType = :entityType AND entityId = :entityId LIMIT 1")
+    suspend fun getSyncQueueItemByEntity(entityType: String, entityId: String): SyncQueueEntity?
+
+    @Query("SELECT * FROM sync_queue WHERE status != 'COMPLETED' ORDER BY createdAt ASC, queueId ASC")
+    suspend fun getPendingSyncQueueItems(): List<SyncQueueEntity>
+
+    @Query(
+        """
+        UPDATE sync_queue
+        SET status = :status,
+            retryCount = :retryCount,
+            lastError = :lastError,
+            lastAttemptAt = :lastAttemptAt
+        WHERE queueId = :queueId
+        """
+    )
+    suspend fun updateSyncQueueAttempt(
+        queueId: String,
+        status: String,
+        retryCount: Int,
+        lastError: String?,
+        lastAttemptAt: Long?
+    ): Int
+
+    @Transaction
+    suspend fun recordVisitSyncRetryState(
+        visitId: String,
+        visitSyncStatus: String,
+        queueId: String,
+        queueStatus: String,
+        retryCount: Int,
+        lastError: String?,
+        lastAttemptAt: Long?
+    ) {
+        val updatedVisitRows = updateVisitSyncStatus(visitId = visitId, syncStatus = visitSyncStatus)
+        if (updatedVisitRows <= 0) {
+            throw IllegalStateException("Failed to update visit status for visitId: $visitId")
+        }
+        val updatedQueueRows = updateSyncQueueAttempt(
+            queueId = queueId,
+            status = queueStatus,
+            retryCount = retryCount,
+            lastError = lastError,
+            lastAttemptAt = lastAttemptAt
+        )
+        if (updatedQueueRows <= 0) {
+            throw IllegalStateException("Failed to update sync queue attempt for queueId: $queueId")
+        }
+    }
+
+    @Transaction
+    suspend fun markVisitSyncedAtomically(visitId: String, queueId: String) {
+        val updatedVisit = updateVisitSyncStatus(visitId, "SYNCED")
+        if (updatedVisit <= 0) {
+            throw IllegalStateException("Failed to mark visit synced for visitId: $visitId")
+        }
+        deleteSyncQueueItem(queueId)
+    }
+
+    @Transaction
+    suspend fun recordVisitSyncAttemptFailureAtomically(
+        visitId: String,
+        nextVisitSyncStatus: String,
+        errorMessage: String,
+        attemptAtMillis: Long,
+        fallbackQueueItem: SyncQueueEntity
+    ) {
+        val updatedVisit = updateVisitSyncStatus(visitId, nextVisitSyncStatus)
+        if (updatedVisit <= 0) {
+            throw IllegalStateException("Failed to update visit status for visitId: $visitId")
+        }
+        val existingQueue = getSyncQueueItemByEntity("VISIT", visitId)
+        if (existingQueue != null) {
+            val updatedQueue = updateSyncQueueAttempt(
+                queueId = existingQueue.queueId,
+                status = "FAILED",
+                retryCount = existingQueue.retryCount + 1,
+                lastError = errorMessage,
+                lastAttemptAt = attemptAtMillis
+            )
+            if (updatedQueue <= 0) {
+                throw IllegalStateException("Failed to update sync queue attempt for queueId: ${existingQueue.queueId}")
+            }
+        } else {
+            insertSyncQueue(
+                fallbackQueueItem.copy(
+                    status = "FAILED",
+                    retryCount = 1,
+                    lastError = errorMessage,
+                    lastAttemptAt = attemptAtMillis
+                )
+            )
+        }
+    }
+
+    @Transaction
+    suspend fun resetVisitForRetryAtomically(
+        visitId: String,
+        fallbackQueueItem: SyncQueueEntity
+    ) {
+        val updatedVisit = updateVisitSyncStatus(visitId, "RETRY_PENDING")
+        if (updatedVisit <= 0) {
+            throw IllegalStateException("Failed to update visit status for retry for visitId: $visitId")
+        }
+        val existingQueue = getSyncQueueItemByEntity("VISIT", visitId)
+        if (existingQueue != null) {
+            val updatedQueue = updateSyncQueueAttempt(
+                queueId = existingQueue.queueId,
+                status = "PENDING",
+                retryCount = existingQueue.retryCount,
+                lastError = existingQueue.lastError,
+                lastAttemptAt = existingQueue.lastAttemptAt
+            )
+            if (updatedQueue <= 0) {
+                throw IllegalStateException("Failed to update sync queue attempt for retry for queueId: ${existingQueue.queueId}")
+            }
+        } else {
+            insertSyncQueue(fallbackQueueItem.copy(status = "PENDING"))
+        }
+    }
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertSyncQueue(item: SyncQueueEntity)
@@ -390,7 +529,7 @@ internal interface PlanHistoryDao {
         VisitEntity::class,
         SyncQueueEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 internal abstract class AppDatabase : RoomDatabase() {
@@ -437,6 +576,18 @@ internal abstract class AppDatabase : RoomDatabase() {
                     )
                     """.trimIndent()
                 )
+            }
+        }
+
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE sync_queue ADD COLUMN entityId TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE sync_queue ADD COLUMN status TEXT NOT NULL DEFAULT 'PENDING'")
+                db.execSQL("ALTER TABLE sync_queue ADD COLUMN lastError TEXT")
+                db.execSQL("ALTER TABLE sync_queue ADD COLUMN lastAttemptAt INTEGER")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_sync_queue_entityType_entityId ON sync_queue(entityType, entityId)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_sync_queue_status ON sync_queue(status)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_visits_syncStatus ON visits(syncStatus)")
             }
         }
     }

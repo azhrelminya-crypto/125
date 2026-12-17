@@ -14,6 +14,7 @@ import com.example.domain.repository.AuthRepository
 import com.example.domain.repository.MonthlyPlanRepository
 import com.example.domain.repository.PlanAssignmentRepository
 import com.example.domain.repository.PlanHistoryRepository
+import com.example.domain.repository.SaveVisitResult
 import com.example.domain.repository.SupervisionRepository
 import com.example.domain.repository.UserRepository
 import kotlinx.coroutines.flow.Flow
@@ -45,9 +46,11 @@ class VerifySessionUseCase(
 }
 
 class SignOutUseCase(
-    private val authRepository: AuthRepository
+    private val authRepository: AuthRepository,
+    private val onSignOutStarted: (() -> Unit)? = null
 ) {
     suspend operator fun invoke(): SignOutResult {
+        onSignOutStarted?.invoke()
         return authRepository.signOut()
     }
 }
@@ -57,6 +60,14 @@ class GetVisitsUseCase(
 ) {
     operator fun invoke(): Flow<List<Visit>> {
         return supervisionRepository.getVisits()
+    }
+}
+
+class SaveVisitUseCase(
+    private val supervisionRepository: SupervisionRepository
+) {
+    suspend operator fun invoke(visit: Visit, assignmentStatus: String? = null): SaveVisitResult {
+        return supervisionRepository.saveVisit(visit, assignmentStatus)
     }
 }
 
@@ -333,5 +344,21 @@ class RefreshPlanHistoryUseCase(
             planId = planId,
             administrationId = administrationId
         )
+    }
+}
+
+class SyncVisitsUseCase(
+    private val visitSyncEngine: com.example.data.repository.VisitSyncEngine
+) {
+    suspend operator fun invoke(): com.example.data.repository.VisitSyncEngineResult {
+        return visitSyncEngine.syncPendingVisits()
+    }
+}
+
+class RetryVisitSyncUseCase(
+    private val supervisionRepository: SupervisionRepository
+) {
+    suspend operator fun invoke(visitId: String): Boolean {
+        return supervisionRepository.resetVisitForRetry(visitId)
     }
 }

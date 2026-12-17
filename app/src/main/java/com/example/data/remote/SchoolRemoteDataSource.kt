@@ -53,6 +53,7 @@ internal data class RemoteSchoolServerMetadata(
 internal interface SchoolFirestoreGateway {
     suspend fun getCallerProfileDocument(employeeId: String): RemoteUserSnapshotData
     suspend fun listSchools(administrationIdFilter: String?): List<School>
+    suspend fun listCachedSchools(administrationIdFilter: String?): List<School> = emptyList()
     suspend fun administrationExists(administrationId: String): Boolean
     suspend fun schoolExistsByQuery(schoolId: String, administrationIdFilter: String?): Boolean
     suspend fun getSchoolMetadata(schoolId: String): RemoteSchoolServerMetadata
@@ -78,7 +79,28 @@ private class FirebaseSchoolFirestoreGateway(
         if (cleanFilter != null) {
             query = query.whereEqualTo("administrationId", cleanFilter)
         }
-        val snapshot = query.get(Source.SERVER).await()
+        val snapshot = try {
+            retryOnceOnTransientUnavailable {
+                query.get(Source.SERVER).await()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (e.hasNetworkFailureInCauseChain()) {
+                val cachedSnapshot = runCatching { query.get(Source.CACHE).await() }.getOrNull()
+                if (cachedSnapshot != null && !cachedSnapshot.isEmpty) {
+                    val cachedMapped = cachedSnapshot.documents.mapNotNull(::mapDocumentToSchool)
+                    if (cachedMapped.isNotEmpty()) {
+                        Log.w(
+                            TAG,
+                            "Recovered ${cachedMapped.size} schools from Firestore CACHE after server network failure: administrationId=${cleanFilter ?: "ALL"}"
+                        )
+                        return cachedMapped
+                    }
+                }
+            }
+            throw e
+        }
         val mapped = mutableListOf<School>()
         var skippedCount = 0
         for (doc in snapshot.documents) {
@@ -94,6 +116,17 @@ private class FirebaseSchoolFirestoreGateway(
             "Firestore schools query completed: administrationId=${cleanFilter ?: "ALL"}, rawDocs=${snapshot.size()}, mappedSchools=${mapped.size}, skippedMalformed=$skippedCount"
         )
         return mapped
+    }
+
+    override suspend fun listCachedSchools(administrationIdFilter: String?): List<School> {
+        var query: Query = firestore.collection("schools")
+        val cleanFilter = administrationIdFilter?.trim()?.takeIf { it.isNotEmpty() && it != "ALL" }
+        if (cleanFilter != null) {
+            query = query.whereEqualTo("administrationId", cleanFilter)
+        }
+        val snapshot = query.get(Source.CACHE).await()
+        if (snapshot.isEmpty) return emptyList()
+        return snapshot.documents.mapNotNull(::mapDocumentToSchool)
     }
 
     override suspend fun administrationExists(administrationId: String): Boolean {
@@ -195,23 +228,53 @@ private class FirebaseSchoolFirestoreGateway(
 
 class SchoolRemoteDataSource internal constructor(
     private val gateway: SchoolFirestoreGateway,
-    private val authSessionProvider: AuthSessionProvider? = null
+    private val authSessionProvider: AuthSessionProvider? = null,
+    private val connectivityChecker: NetworkConnectivityChecker = NetworkConnectivityChecker.AlwaysAvailable
 ) {
     constructor(firestore: FirebaseFirestore) : this(
         gateway = FirebaseSchoolFirestoreGateway(firestore),
-        authSessionProvider = null
+        authSessionProvider = null,
+        connectivityChecker = NetworkConnectivityChecker.AlwaysAvailable
     )
 
     internal constructor(
         firestore: FirebaseFirestore,
-        authSessionProvider: AuthSessionProvider?
+        authSessionProvider: AuthSessionProvider?,
+        connectivityChecker: NetworkConnectivityChecker = NetworkConnectivityChecker.AlwaysAvailable
     ) : this(
         gateway = FirebaseSchoolFirestoreGateway(firestore),
-        authSessionProvider = authSessionProvider
+        authSessionProvider = authSessionProvider,
+        connectivityChecker = connectivityChecker
     )
 
     suspend fun fetchSchools(administrationIdFilter: String? = null): Result<List<School>> {
         val cleanFilter = administrationIdFilter?.trim()?.takeIf { it.isNotEmpty() && it != "ALL" }
+        if (!connectivityChecker.isNetworkAvailable()) {
+            val cached = try {
+                gateway.listCachedSchools(cleanFilter)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emptyList()
+            }
+            if (cached.isNotEmpty()) {
+                Log.w(
+                    TAG,
+                    "Device offline; returning ${cached.size} schools from cache for administrationId=${cleanFilter ?: "ALL"}"
+                )
+                return Result.success(cached)
+            }
+            Log.w(
+                TAG,
+                "Schools load skipped while offline (no cached schools): administrationId=${cleanFilter ?: "ALL"}"
+            )
+            return Result.failure(
+                SchoolRemoteNetworkException(
+                    message = "تعذر الاتصال بالخادم أثناء جلب قائمة المدارس؛ يرجى التحقق من الشبكة والمحاولة مجددًا.",
+                    firebaseCode = "UNAVAILABLE"
+                )
+            )
+        }
         Log.i(TAG, "Starting schools load: administrationId=${cleanFilter ?: "ALL"}, source=SERVER")
         return try {
             val list = gateway.listSchools(cleanFilter)
@@ -228,10 +291,12 @@ class SchoolRemoteDataSource internal constructor(
             handleFirestoreError(e, OperationType.LIST, "schools")
             val mapped = mapSanitizedException(e, operationVerbAr = "جلب قائمة المدارس")
             val firebaseCode = extractFirebaseCode(e)
-            Log.e(
-                TAG,
-                "Schools load failed: administrationId=${cleanFilter ?: "ALL"}, errorType=${mapped.javaClass.simpleName}, rootErrorType=${e.javaClass.simpleName}, firebaseCode=$firebaseCode"
-            )
+            val logMsg = "Schools load failed: administrationId=${cleanFilter ?: "ALL"}, errorType=${mapped.javaClass.simpleName}, rootErrorType=${e.javaClass.simpleName}, firebaseCode=$firebaseCode"
+            if (mapped is SchoolRemoteNetworkException) {
+                Log.w(TAG, logMsg)
+            } else {
+                Log.e(TAG, logMsg)
+            }
             Result.failure(mapped)
         }
     }

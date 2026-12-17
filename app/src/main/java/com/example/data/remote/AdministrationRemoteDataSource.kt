@@ -1,49 +1,77 @@
 package com.example.data.remote
 
+import android.util.Log
 import com.example.domain.model.Administration
-import com.google.firebase.Timestamp
+import com.google.firebase.FirebaseNetworkException
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.Source
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.tasks.await
-import java.util.Date
 
 class AdministrationRemoteDataSource(
-    private val firestore: FirebaseFirestore
+    private val firestore: FirebaseFirestore,
+    private val connectivityChecker: NetworkConnectivityChecker = NetworkConnectivityChecker.AlwaysAvailable
 ) {
     suspend fun fetchAdministrations(administrationIdFilter: String? = null): Result<List<Administration>> {
-        return try {
-            val cleanFilter = administrationIdFilter?.trim()?.takeIf { it.isNotEmpty() && it != "ALL" }
-            val query = if (cleanFilter != null) {
-                firestore.collection("administrations").whereEqualTo("administrationId", cleanFilter)
-            } else {
-                firestore.collection("administrations")
-            }
-            val snapshot = query
-                .get(Source.SERVER)
-                .await()
+        val cleanFilter = administrationIdFilter?.trim()?.takeIf { it.isNotEmpty() && it != "ALL" }
+        val query: Query = if (cleanFilter != null) {
+            firestore.collection("administrations").whereEqualTo("administrationId", cleanFilter)
+        } else {
+            firestore.collection("administrations")
+        }
 
-            val list = snapshot.documents.mapNotNull { doc ->
-                val id = doc.getString("administrationId") ?: doc.id
-                val name = doc.getString("name") ?: return@mapNotNull null
-                val managerName = doc.getString("managerName") ?: ""
-                val contactInfo = doc.getString("contactInfo") ?: ""
-                val isActive = doc.getBoolean("isActive") ?: true
-                Administration(
-                    administrationId = id,
-                    name = name,
-                    managerName = managerName,
-                    contactInfo = contactInfo,
-                    isActive = isActive
-                )
+        if (!connectivityChecker.isNetworkAvailable()) {
+            val cached = runCatching { query.get(Source.CACHE).await() }.getOrNull()
+            if (cached != null && !cached.isEmpty) {
+                Log.w("AdministrationRemoteDS", "Offline; returning administrations from Firestore CACHE")
+                return Result.success(mapSnapshots(cached.documents))
             }
-            Result.success(list)
+            return Result.failure(FirebaseNetworkException("Offline: network unavailable"))
+        }
+
+        return try {
+            val snapshot = try {
+                retryOnceOnTransientUnavailable {
+                    query.get(Source.SERVER).await()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (e.hasNetworkFailureInCauseChain()) {
+                    val cached = runCatching { query.get(Source.CACHE).await() }.getOrNull()
+                    if (cached != null && !cached.isEmpty) {
+                        Log.w("AdministrationRemoteDS", "Recovered administrations from CACHE after network failure")
+                        return Result.success(mapSnapshots(cached.documents))
+                    }
+                }
+                throw e
+            }
+
+            Result.success(mapSnapshots(snapshot.documents))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.LIST, "administrations")
             Result.failure(e)
+        }
+    }
+
+    private fun mapSnapshots(documents: List<com.google.firebase.firestore.DocumentSnapshot>): List<Administration> {
+        return documents.mapNotNull { doc ->
+            val id = doc.getString("administrationId") ?: doc.id
+            val name = doc.getString("name") ?: return@mapNotNull null
+            val managerName = doc.getString("managerName") ?: ""
+            val contactInfo = doc.getString("contactInfo") ?: ""
+            val isActive = doc.getBoolean("isActive") ?: true
+            Administration(
+                administrationId = id,
+                name = name,
+                managerName = managerName,
+                contactInfo = contactInfo,
+                isActive = isActive
+            )
         }
     }
 

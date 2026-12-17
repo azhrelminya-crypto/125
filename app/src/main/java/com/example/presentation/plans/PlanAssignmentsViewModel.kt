@@ -58,6 +58,7 @@ data class PlanAssignmentsUiState(
     val schoolsLoadStatus: SchoolsLoadDiagnosticStatus = SchoolsLoadDiagnosticStatus.IDLE,
     val schoolsErrorMessage: String? = null,
     val schoolsErrorCode: String? = null,
+    val schoolsOfflineNotice: String? = null,
     val schoolsRetrievedCount: Int = 0,
     val schoolsFilteredCount: Int = 0,
     val isLoading: Boolean = false,
@@ -165,7 +166,12 @@ class PlanAssignmentsViewModel(
                 )
 
                 _uiState.update { current ->
+                    val promoteNetworkErrorToNotice =
+                        activeFiltered.isNotEmpty() &&
+                            current.schoolsLoadStatus == SchoolsLoadDiagnosticStatus.NETWORK_OR_DNS_ERROR
                     val resolvedStatus = when {
+                        current.schoolsLoadStatus == SchoolsLoadDiagnosticStatus.PERMISSION_DENIED_ERROR ->
+                            SchoolsLoadDiagnosticStatus.PERMISSION_DENIED_ERROR
                         activeFiltered.isNotEmpty() -> SchoolsLoadDiagnosticStatus.LOADED_WITH_RESULTS
                         current.isSchoolsLoading -> SchoolsLoadDiagnosticStatus.LOADING
                         current.schoolsErrorMessage != null -> current.schoolsLoadStatus
@@ -187,6 +193,12 @@ class PlanAssignmentsViewModel(
                         schoolsRetrievedCount = retrievedCount,
                         schoolsFilteredCount = activeFiltered.size,
                         schoolsLoadStatus = resolvedStatus,
+                        schoolsErrorMessage = if (promoteNetworkErrorToNotice) null else current.schoolsErrorMessage,
+                        schoolsOfflineNotice = if (promoteNetworkErrorToNotice) {
+                            "تعذر تحديث المدارس من الخادم؛ يتم عرض المدارس المحفوظة محليًا (${activeFiltered.size})."
+                        } else {
+                            current.schoolsOfflineNotice
+                        },
                         createSchoolId = updatedCreateSchoolId
                     )
                 }
@@ -209,7 +221,8 @@ class PlanAssignmentsViewModel(
                     isSchoolsLoading = true,
                     schoolsLoadStatus = SchoolsLoadDiagnosticStatus.LOADING,
                     schoolsErrorMessage = null,
-                    schoolsErrorCode = null
+                    schoolsErrorCode = null,
+                    schoolsOfflineNotice = null
                 )
             }
 
@@ -239,23 +252,39 @@ class PlanAssignmentsViewModel(
                         isSchoolsLoading = false,
                         schoolsLoadStatus = status,
                         schoolsErrorMessage = null,
-                        schoolsErrorCode = null
+                        schoolsErrorCode = null,
+                        schoolsOfflineNotice = null
                     )
                 }
             } else {
                 val ex = result.exceptionOrNull()
                 val (status, message, code) = classifySchoolLoadError(ex, targetAdministrationId)
-                Log.e(
-                    TAG,
-                    "Remote schools load failed: planId=$planId, administrationId=$targetAdministrationId, errorType=${ex?.javaClass?.simpleName}, firebaseCode=$code, status=$status"
-                )
+                val logMsg = "Remote schools load failed: planId=$planId, administrationId=$targetAdministrationId, errorType=${ex?.javaClass?.simpleName}, firebaseCode=$code, status=$status"
+                if (status == SchoolsLoadDiagnosticStatus.NETWORK_OR_DNS_ERROR) {
+                    Log.w(TAG, logMsg)
+                } else {
+                    Log.e(TAG, logMsg)
+                }
                 _uiState.update { current ->
-                    current.copy(
-                        isSchoolsLoading = false,
-                        schoolsLoadStatus = status,
-                        schoolsErrorMessage = message,
-                        schoolsErrorCode = code
-                    )
+                    if (status == SchoolsLoadDiagnosticStatus.NETWORK_OR_DNS_ERROR &&
+                        current.availableSchools.isNotEmpty()
+                    ) {
+                        current.copy(
+                            isSchoolsLoading = false,
+                            schoolsLoadStatus = SchoolsLoadDiagnosticStatus.LOADED_WITH_RESULTS,
+                            schoolsErrorMessage = null,
+                            schoolsErrorCode = code,
+                            schoolsOfflineNotice = "تعذر تحديث المدارس من الخادم؛ يتم عرض المدارس المحفوظة محليًا (${current.availableSchools.size})."
+                        )
+                    } else {
+                        current.copy(
+                            isSchoolsLoading = false,
+                            schoolsLoadStatus = status,
+                            schoolsErrorMessage = message,
+                            schoolsErrorCode = code,
+                            schoolsOfflineNotice = null
+                        )
+                    }
                 }
             }
         }
@@ -388,7 +417,10 @@ class PlanAssignmentsViewModel(
             )
         }
 
-        if (_uiState.value.availableSchools.isEmpty() || _uiState.value.schoolsErrorMessage != null) {
+        if (_uiState.value.availableSchools.isEmpty() ||
+            _uiState.value.schoolsErrorMessage != null ||
+            _uiState.value.schoolsOfflineNotice != null
+        ) {
             refreshSchools()
         }
     }

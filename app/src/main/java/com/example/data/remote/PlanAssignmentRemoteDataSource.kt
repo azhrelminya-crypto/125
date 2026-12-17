@@ -4,6 +4,7 @@ import com.example.domain.model.MonthlyPlanStatus
 import com.example.domain.model.PlanAssignment
 import com.example.domain.model.PlanAssignmentStatus
 import com.example.domain.model.PlanHistory
+import com.example.domain.model.User
 import com.example.domain.model.UserRole
 import com.example.domain.repository.AuthSessionProvider
 import com.example.security.PlanValidationError
@@ -14,27 +15,37 @@ import kotlinx.coroutines.CancellationException
 
 class PlanAssignmentRemoteDataSource internal constructor(
     private val gateway: PlanFirestoreGateway,
-    private val authSessionProvider: AuthSessionProvider
+    private val authSessionProvider: AuthSessionProvider,
+    private val connectivityChecker: NetworkConnectivityChecker = NetworkConnectivityChecker.AlwaysAvailable
 ) {
     constructor(
         firestore: FirebaseFirestore,
-        authSessionProvider: AuthSessionProvider
+        authSessionProvider: AuthSessionProvider,
+        connectivityChecker: NetworkConnectivityChecker = NetworkConnectivityChecker.AlwaysAvailable
     ) : this(
         gateway = FirebasePlanFirestoreGateway(firestore),
-        authSessionProvider = authSessionProvider
+        authSessionProvider = authSessionProvider,
+        connectivityChecker = connectivityChecker
     )
 
     suspend fun fetchAssignments(
         planIdFilter: String? = null,
         administrationIdFilter: String? = null,
-        supervisorIdFilter: String? = null
+        supervisorIdFilter: String? = null,
+        preVerifiedCaller: User? = null
     ): Result<List<PlanAssignment>> {
         val cleanPlanId = planIdFilter?.trim()?.takeIf { it.isNotEmpty() }
         val cleanAdminId = administrationIdFilter?.trim()?.takeIf { it.isNotEmpty() && it != "ALL" }
         val cleanSupervisorId = supervisorIdFilter?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
 
+        if (!connectivityChecker.isNetworkAvailable()) {
+            return Result.failure(
+                PlanRemoteNetworkException("تعذر الاتصال بالخادم أثناء معالجة تكليفات الخطة؛ يرجى التحقق من الشبكة والمحاولة مجددًا.")
+            )
+        }
+
         return try {
-            val caller = PlanFirestoreSupport.verifyCallerFromServer(authSessionProvider, gateway)
+            val caller = preVerifiedCaller ?: PlanFirestoreSupport.verifyCallerFromServer(authSessionProvider, gateway)
             val (queryAdminId, querySupervisorId) = when (caller.role) {
                 UserRole.GENERAL_ADMIN -> cleanAdminId to cleanSupervisorId
                 UserRole.ADMINISTRATION_MANAGER -> {
@@ -80,10 +91,16 @@ class PlanAssignmentRemoteDataSource internal constructor(
     suspend fun createAssignment(
         assignment: PlanAssignment,
         details: String = "إضافة تكليف مدرسة إلى الخطة الشهرية",
-        historyId: String? = null
+        historyId: String? = null,
+        preVerifiedCaller: User? = null
     ): Result<PlanAssignment> {
+        if (!connectivityChecker.isNetworkAvailable()) {
+            return Result.failure(
+                PlanRemoteNetworkException("تعذر الاتصال بالخادم أثناء معالجة التكليف؛ يرجى التحقق من الشبكة والمحاولة مجددًا.")
+            )
+        }
         return try {
-            val caller = PlanFirestoreSupport.verifyCallerFromServer(authSessionProvider, gateway)
+            val caller = preVerifiedCaller ?: PlanFirestoreSupport.verifyCallerFromServer(authSessionProvider, gateway)
 
             val validation = PlanValidator.validateAssignmentForCreation(assignment)
             if (validation is PlanValidationResult.Invalid) {
@@ -168,10 +185,16 @@ class PlanAssignmentRemoteDataSource internal constructor(
         assignment: PlanAssignment,
         expectedVersion: Int,
         details: String = "تحديث بيانات التكليف",
-        historyId: String? = null
+        historyId: String? = null,
+        preVerifiedCaller: User? = null
     ): Result<PlanAssignment> {
+        if (!connectivityChecker.isNetworkAvailable()) {
+            return Result.failure(
+                PlanRemoteNetworkException("تعذر الاتصال بالخادم أثناء معالجة التكليف؛ يرجى التحقق من الشبكة والمحاولة مجددًا.")
+            )
+        }
         return try {
-            val caller = PlanFirestoreSupport.verifyCallerFromServer(authSessionProvider, gateway)
+            val caller = preVerifiedCaller ?: PlanFirestoreSupport.verifyCallerFromServer(authSessionProvider, gateway)
 
             val baseValidation = PlanValidator.validateAssignmentForUpdate(assignment)
             if (baseValidation is PlanValidationResult.Invalid) {

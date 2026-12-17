@@ -242,8 +242,24 @@ object VisitStatus {
 object VisitSyncStatus {
     const val LOCAL_ONLY = "LOCAL_ONLY"
     const val PENDING = "PENDING"
-    const val SYNCED = "SYNCED"
+    const val SYNCING = "SYNCING"
     const val FAILED = "FAILED"
+    const val RETRY_PENDING = "RETRY_PENDING"
+    const val SYNCED = "SYNCED"
+
+    val UNSYNCED_STATUSES = setOf(
+        LOCAL_ONLY,
+        PENDING,
+        SYNCING,
+        FAILED,
+        RETRY_PENDING
+    )
+
+    val ALL = UNSYNCED_STATUSES + SYNCED
+
+    fun isValid(status: String): Boolean = status in ALL
+
+    fun isUnsynced(status: String): Boolean = status in UNSYNCED_STATUSES || status != SYNCED
 }
 
 data class Visit(

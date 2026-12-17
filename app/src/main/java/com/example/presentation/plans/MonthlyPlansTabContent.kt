@@ -79,7 +79,8 @@ fun MonthlyPlansTabContent(
                     onEditTargetDateChange = assignmentsViewModel::onEditTargetDateChange,
                     onEditStatusChange = assignmentsViewModel::onEditStatusChange,
                     onSubmitEdit = assignmentsViewModel::submitUpdateAssignment,
-                    onClearMessages = assignmentsViewModel::clearMessages
+                    onClearMessages = assignmentsViewModel::clearMessages,
+                    onDismissAssignmentDetail = { assignmentsViewModel.selectAssignmentForDetail(null) }
                 )
             } else {
                 viewModel.navigateBackToPlansList()
@@ -130,6 +131,7 @@ fun MonthlyPlansTabContent(
                 onStatusFilterChange = viewModel::setStatusFilter,
                 onRefresh = viewModel::refresh,
                 onPlanClick = viewModel::selectPlanForDetail,
+                onDismissPlanDetail = { viewModel.selectPlanForDetail(null) },
                 onViewAssignments = viewModel::navigateToAssignments,
                 onViewHistory = viewModel::navigateToHistory,
                 onOpenCreateDialog = viewModel::openCreateDialog,
@@ -198,7 +200,8 @@ fun MonthlyPlansListView(
     onTargetStatusSelected: (String) -> Unit,
     onStatusAdminNotesChange: (String) -> Unit,
     onSubmitChangeStatus: () -> Unit,
-    onClearMessages: () -> Unit
+    onClearMessages: () -> Unit,
+    onDismissPlanDetail: () -> Unit = {}
 ) {
     val filteredPlans = remember(
         uiState.plans,
@@ -554,7 +557,7 @@ fun MonthlyPlansListView(
         PlanDetailsDialog(
             plan = uiState.selectedPlanForDetail,
             currentUser = uiState.currentUser,
-            onDismiss = { onPlanClick(uiState.selectedPlanForDetail) },
+            onDismiss = onDismissPlanDetail,
             onViewAssignments = { onViewAssignments(uiState.selectedPlanForDetail) },
             onViewHistory = { onViewHistory(uiState.selectedPlanForDetail) }
         )

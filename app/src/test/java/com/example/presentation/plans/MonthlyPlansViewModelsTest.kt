@@ -118,10 +118,12 @@ class MonthlyPlansViewModelsTest {
         var listAssignmentsError: Throwable? = null
         var listHistoryError: Throwable? = null
         var runTransactionError: Throwable? = null
+        var callerProfileReads: Int = 0
 
         var delayMillis: Long = 0L
 
         override suspend fun getCallerProfileDocument(employeeId: String): RemoteUserSnapshotData {
+            callerProfileReads++
             return users[employeeId] ?: RemoteUserSnapshotData(
                 exists = false,
                 uid = null,
@@ -1424,6 +1426,93 @@ class MonthlyPlansViewModelsTest {
             assertEquals(1, vmDnsError.uiState.value.schoolsRetrievedCount)
             assertEquals(0, vmDnsError.uiState.value.schoolsFilteredCount)
             assertTrue(vmDnsError.uiState.value.availableSchools.isEmpty())
+        } finally {
+            localDb.close()
+        }
+    }
+
+    @Test
+    fun testPlanAssignmentsPreservesCachedSchoolsWhenRemoteRefreshHitsUnavailableAndDeduplicatesCallerReads() = runTest {
+        setSessionUser(adminUser)
+        putRemotePlan("plan_cached_east", "admin_east", "supeast1", status = MonthlyPlanStatus.APPROVED)
+
+        val localDb = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .setQueryExecutor { it.run() }
+            .setTransactionExecutor { it.run() }
+            .build()
+        try {
+            localDb.userDao().insertUser(
+                UserEntity(
+                    employeeId = adminUser.employeeId,
+                    uid = adminUser.uid,
+                    fullName = adminUser.fullName,
+                    role = adminUser.role.name,
+                    administrationId = adminUser.administrationId,
+                    specialization = null,
+                    phone = adminUser.phone,
+                    internalEmail = adminUser.internalEmail,
+                    isActive = true,
+                    isApproved = true,
+                    createdAt = now
+                )
+            )
+            localDb.supervisionDao().insertSchool(
+                SchoolEntity("sch_cached_east_1", "مدرسة شرق المحفوظة", "SCHOOL", "admin_east", "", 30.0, 31.0, true)
+            )
+
+            val failingGateway = object : SchoolFirestoreGateway {
+                override suspend fun getCallerProfileDocument(employeeId: String) =
+                    fakePlanGateway.getCallerProfileDocument(employeeId)
+                override suspend fun listSchools(administrationIdFilter: String?): List<School> {
+                    throw FirebaseFirestoreException(
+                        "UNAVAILABLE: DNS host unreachable",
+                        FirebaseFirestoreException.Code.UNAVAILABLE
+                    )
+                }
+                override suspend fun administrationExists(administrationId: String) = true
+                override suspend fun schoolExistsByQuery(schoolId: String, administrationIdFilter: String?) = false
+                override suspend fun getSchoolMetadata(schoolId: String) = RemoteSchoolServerMetadata(false, null, null, false)
+                override suspend fun createSchool(school: School) {}
+                override suspend fun updateSchool(school: School) {}
+            }
+
+            val remoteSchoolSource = SchoolRemoteDataSource(failingGateway, testAuthSessionProvider)
+            val localUserRepo = UserRepositoryImpl(localDb.userDao(), testAuthSessionProvider, userRemote)
+            val scopedSupervisionRepo = SupervisionRepositoryImpl(
+                supervisionDao = localDb.supervisionDao(),
+                userRepository = localUserRepo,
+                authSessionProvider = testAuthSessionProvider,
+                schoolRemoteDataSource = remoteSchoolSource
+            )
+
+            fakePlanGateway.callerProfileReads = 0
+            val asgVm = PlanAssignmentsViewModel(
+                observePlanAssignmentsUseCase = observePlanAssignmentsUseCase,
+                fetchPlanAssignmentsForPlanUseCase = fetchPlanAssignmentsForPlanUseCase,
+                createPlanAssignmentUseCase = createPlanAssignmentUseCase,
+                updatePlanAssignmentUseCase = updatePlanAssignmentUseCase,
+                getSchoolsUseCase = GetSchoolsUseCase(scopedSupervisionRepo),
+                currentUser = adminUser,
+                planId = "plan_cached_east",
+                planAdministrationId = "admin_east",
+                planSupervisorId = "supeast1",
+                planMonth = 10,
+                planYear = 2026,
+                planStatus = MonthlyPlanStatus.APPROVED,
+                refreshSchoolsUseCase = RefreshSchoolsUseCase(scopedSupervisionRepo)
+            )
+            advanceUntilIdle()
+
+            // Verify caller profile was read only ONCE (not duplicated across RepositoryImpl + RemoteDataSource)
+            assertEquals(1, fakePlanGateway.callerProfileReads)
+
+            // Verify valid cached schools are preserved instead of surfacing NETWORK_OR_DNS_ERROR
+            assertEquals(1, asgVm.uiState.value.availableSchools.size)
+            assertEquals("sch_cached_east_1", asgVm.uiState.value.availableSchools.first().schoolId)
+            assertEquals(SchoolsLoadDiagnosticStatus.LOADED_WITH_RESULTS, asgVm.uiState.value.schoolsLoadStatus)
+            assertNull(asgVm.uiState.value.schoolsErrorMessage)
+            assertNotNull(asgVm.uiState.value.schoolsOfflineNotice)
         } finally {
             localDb.close()
         }

@@ -207,18 +207,22 @@ internal class FirebasePlanFirestoreGateway(
 ) : PlanFirestoreGateway {
 
     override suspend fun getCallerProfileDocument(employeeId: String): RemoteUserSnapshotData {
-        val snapshot = firestore.collection("users")
-            .document(employeeId)
-            .get(Source.SERVER)
-            .await()
+        val snapshot = retryOnceOnTransientUnavailable {
+            firestore.collection("users")
+                .document(employeeId)
+                .get(Source.SERVER)
+                .await()
+        }
         return mapSnapshotToRemoteUser(snapshot)
     }
 
     override suspend fun getMonthlyPlanDocument(planId: String): RawMonthlyPlanDocument? {
-        val snapshot = firestore.collection("monthly_plans")
-            .document(planId)
-            .get(Source.SERVER)
-            .await()
+        val snapshot = retryOnceOnTransientUnavailable {
+            firestore.collection("monthly_plans")
+                .document(planId)
+                .get(Source.SERVER)
+                .await()
+        }
         return if (snapshot.exists()) mapSnapshotToRawMonthlyPlan(snapshot) else null
     }
 
@@ -233,15 +237,19 @@ internal class FirebasePlanFirestoreGateway(
         if (!supervisorId.isNullOrBlank()) {
             query = query.whereEqualTo("supervisorId", supervisorId)
         }
-        val snapshot = query.get(Source.SERVER).await()
+        val snapshot = retryOnceOnTransientUnavailable {
+            query.get(Source.SERVER).await()
+        }
         return snapshot.documents.map(::mapSnapshotToRawMonthlyPlan)
     }
 
     override suspend fun getPlanAssignmentDocument(assignmentId: String): RawPlanAssignmentDocument? {
-        val snapshot = firestore.collection("plan_assignments")
-            .document(assignmentId)
-            .get(Source.SERVER)
-            .await()
+        val snapshot = retryOnceOnTransientUnavailable {
+            firestore.collection("plan_assignments")
+                .document(assignmentId)
+                .get(Source.SERVER)
+                .await()
+        }
         return if (snapshot.exists()) mapSnapshotToRawPlanAssignment(snapshot) else null
     }
 
@@ -260,7 +268,9 @@ internal class FirebasePlanFirestoreGateway(
         if (!planId.isNullOrBlank()) {
             query = query.whereEqualTo("planId", planId)
         }
-        val snapshot = query.get(Source.SERVER).await()
+        val snapshot = retryOnceOnTransientUnavailable {
+            query.get(Source.SERVER).await()
+        }
         return snapshot.documents.map(::mapSnapshotToRawPlanAssignment)
     }
 
@@ -275,7 +285,9 @@ internal class FirebasePlanFirestoreGateway(
         if (!planId.isNullOrBlank()) {
             query = query.whereEqualTo("planId", planId)
         }
-        val snapshot = query.get(Source.SERVER).await()
+        val snapshot = retryOnceOnTransientUnavailable {
+            query.get(Source.SERVER).await()
+        }
         return snapshot.documents.map(::mapSnapshotToRawPlanHistory)
     }
 

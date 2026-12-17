@@ -185,6 +185,17 @@ interface UserRepository {
 
 interface SupervisionRepository {
     fun getVisits(): Flow<List<Visit>>
+    suspend fun getVisitById(visitId: String): Visit?
+    suspend fun getUnsyncedVisits(): List<Visit>
+    fun observeUnsyncedVisits(): Flow<List<Visit>>
+    suspend fun updateVisitSyncStatus(visitId: String, syncStatus: String): Boolean
+    suspend fun recordVisitSyncAttemptFailure(
+        visitId: String,
+        errorMessage: String,
+        attemptAtMillis: Long = System.currentTimeMillis(),
+        nextVisitSyncStatus: String = com.example.domain.model.VisitSyncStatus.FAILED
+    ): Boolean
+    suspend fun resetVisitForRetry(visitId: String): Boolean
     suspend fun saveVisit(visit: Visit, assignmentStatus: String? = null): SaveVisitResult
     fun getAdministrations(): Flow<List<Administration>>
     suspend fun refreshAdministrations(): Result<Unit>

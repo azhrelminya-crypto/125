@@ -53,6 +53,26 @@ fun SupervisorScreen(
         }
     )
 
+    val visitsViewModel: SupervisorVisitsViewModel = viewModel(
+        key = "visits_${currentUser.uid}_${currentUser.role.name}_${currentUser.administrationId}",
+        factory = viewModelFactory {
+            initializer {
+                SupervisorVisitsViewModel(
+                    getSchoolsUseCase = appContainer.getSchoolsUseCase,
+                    refreshSchoolsUseCase = appContainer.refreshSchoolsUseCase,
+                    observePlanAssignmentsUseCase = appContainer.observePlanAssignmentsUseCase,
+                    refreshPlanAssignmentsUseCase = appContainer.refreshPlanAssignmentsUseCase,
+                    getVisitsUseCase = appContainer.getVisitsUseCase,
+                    saveVisitUseCase = appContainer.saveVisitUseCase,
+                    syncVisitsUseCase = appContainer.syncVisitsUseCase,
+                    retryVisitSyncUseCase = appContainer.retryVisitSyncUseCase,
+                    locationService = appContainer.locationService,
+                    currentUser = currentUser
+                )
+            }
+        }
+    )
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -100,7 +120,7 @@ fun SupervisorScreen(
         floatingActionButton = {
             if (selectedTab == 1) {
                 FloatingActionButton(
-                    onClick = { /* Stage 7: Handle visit registration with GPS */ },
+                    onClick = { visitsViewModel.openRecordVisitDialog() },
                     containerColor = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.testTag("record_visit_fab")
                 ) {
@@ -122,25 +142,9 @@ fun SupervisorScreen(
                     canSelectAdministration = false,
                     canCreateAndEdit = false
                 )
-                1 -> Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Text(
-                        text = "تسجيل الزيارات الميدانية",
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Text(
-                        text = "الإدارة التابعة: ${currentUser.administrationId} | تسجيل الزيارات الميدانية مع GPS والتوقيت وحفظها محليًا.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                1 -> SupervisorVisitsTabContent(
+                    viewModel = visitsViewModel
+                )
             }
         }
     }

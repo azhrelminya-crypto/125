@@ -8,6 +8,10 @@ import com.example.data.local.PlanAssignmentDao
 import com.example.data.local.PlanHistoryDao
 import com.example.data.local.SchoolEntity
 import com.example.data.local.SupervisionDao
+import com.example.data.local.SyncQueueEntity
+import com.example.data.local.SyncQueueEntityType
+import com.example.data.local.SyncQueueOperationType
+import com.example.data.local.SyncQueueStatus
 import com.example.data.local.UserDao
 import com.example.data.local.UserEntity
 import com.example.data.local.VisitEntity
@@ -20,6 +24,7 @@ import com.example.data.remote.PlanRemotePermissionException
 import com.example.data.remote.PlanRemoteServerException
 import com.example.data.remote.PlanRemoteValidationException
 import com.example.data.remote.SchoolRemoteDataSource
+import com.example.data.remote.SchoolRemoteNetworkException
 import com.example.data.remote.SupervisorCreationDuplicateException
 import com.example.data.remote.SupervisorCreationRemoteSource
 import com.example.data.remote.SupervisorCreationValidationException
@@ -38,6 +43,7 @@ import com.example.domain.model.ServerVerifiedUser
 import com.example.domain.model.User
 import com.example.domain.model.UserRole
 import com.example.domain.model.Visit
+import com.example.domain.model.VisitSyncStatus
 import com.example.domain.repository.AuthSessionProvider
 import com.example.domain.repository.AuthSessionReadBlockReason
 import com.example.domain.repository.AuthSessionSnapshot
@@ -59,6 +65,7 @@ import com.example.security.UserCreationValidationResult
 import com.example.security.UserCreationValidator
 import com.example.security.UserProfileValidationResult
 import com.example.security.UserProfileValidator
+import com.example.security.VisitValidationError
 import com.example.security.VisitValidationResult
 import com.example.security.VisitValidator
 import kotlinx.coroutines.CancellationException
@@ -67,6 +74,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import org.json.JSONObject
 import java.util.Locale
 
 internal class UserRepositoryImpl(
@@ -425,30 +433,115 @@ internal class SupervisionRepositoryImpl(
 ) : SupervisionRepository {
     override fun getVisits(): Flow<List<Visit>> {
         return supervisionDao.getAllVisits().map { list ->
-            list.map { e ->
-                Visit(
-                    visitId = e.visitId,
-                    uid = e.uid,
-                    employeeId = e.employeeId,
-                    supervisorName = e.supervisorName,
-                    administrationId = e.administrationId,
-                    schoolId = e.schoolId,
-                    schoolName = e.schoolName,
-                    planId = e.planId,
-                    assignmentId = e.assignmentId,
-                    visitDate = e.visitDate,
-                    latitude = e.latitude,
-                    longitude = e.longitude,
-                    gpsAccuracyMeters = e.gpsAccuracyMeters,
-                    googleMapsUrl = e.googleMapsUrl,
-                    notes = e.notes,
-                    status = e.status,
-                    isExempted = e.isExempted,
-                    createdAt = e.createdAt,
-                    syncStatus = e.syncStatus
-                )
-            }
+            list.map { it.toDomain() }
         }
+    }
+
+    override suspend fun getVisitById(visitId: String): Visit? {
+        return supervisionDao.getVisitById(visitId)?.toDomain()
+    }
+
+    override suspend fun getUnsyncedVisits(): List<Visit> {
+        return supervisionDao.getUnsyncedVisits().map { it.toDomain() }
+    }
+
+    override fun observeUnsyncedVisits(): Flow<List<Visit>> {
+        return supervisionDao.observeUnsyncedVisits().map { list ->
+            list.map { it.toDomain() }
+        }
+    }
+
+    override suspend fun updateVisitSyncStatus(visitId: String, syncStatus: String): Boolean {
+        if (!VisitSyncStatus.isValid(syncStatus)) return false
+        return supervisionDao.updateVisitSyncStatus(visitId = visitId, syncStatus = syncStatus) > 0
+    }
+
+    override suspend fun recordVisitSyncAttemptFailure(
+        visitId: String,
+        errorMessage: String,
+        attemptAtMillis: Long,
+        nextVisitSyncStatus: String
+    ): Boolean {
+        if (!VisitSyncStatus.isValid(nextVisitSyncStatus) || nextVisitSyncStatus == VisitSyncStatus.SYNCED) {
+            return false
+        }
+        val visit = supervisionDao.getVisitById(visitId) ?: return false
+        val fallbackQueue = buildVisitSyncQueueEntity(visit)
+        return try {
+            supervisionDao.recordVisitSyncAttemptFailureAtomically(
+                visitId = visit.visitId,
+                nextVisitSyncStatus = nextVisitSyncStatus,
+                errorMessage = errorMessage,
+                attemptAtMillis = attemptAtMillis,
+                fallbackQueueItem = fallbackQueue
+            )
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    override suspend fun resetVisitForRetry(visitId: String): Boolean {
+        val visit = supervisionDao.getVisitById(visitId) ?: return false
+        if (visit.syncStatus == VisitSyncStatus.SYNCED) return false
+        val fallbackQueue = buildVisitSyncQueueEntity(visit)
+        return try {
+            supervisionDao.resetVisitForRetryAtomically(
+                visitId = visit.visitId,
+                fallbackQueueItem = fallbackQueue
+            )
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun VisitEntity.toDomain(): Visit = Visit(
+        visitId = visitId,
+        uid = uid,
+        employeeId = employeeId,
+        supervisorName = supervisorName,
+        administrationId = administrationId,
+        schoolId = schoolId,
+        schoolName = schoolName,
+        planId = planId,
+        assignmentId = assignmentId,
+        visitDate = visitDate,
+        latitude = latitude,
+        longitude = longitude,
+        gpsAccuracyMeters = gpsAccuracyMeters,
+        googleMapsUrl = googleMapsUrl,
+        notes = notes,
+        status = status,
+        isExempted = isExempted,
+        createdAt = createdAt,
+        syncStatus = syncStatus
+    )
+
+    private fun buildVisitSyncQueueEntity(entity: VisitEntity): SyncQueueEntity {
+        val payloadJson = JSONObject().apply {
+            put("visitId", entity.visitId)
+            put("uid", entity.uid ?: "")
+            put("employeeId", entity.employeeId)
+            put("administrationId", entity.administrationId)
+            put("schoolId", entity.schoolId)
+            put("planId", entity.planId)
+            put("assignmentId", entity.assignmentId ?: "")
+            put("visitDate", entity.visitDate)
+            put("createdAt", entity.createdAt ?: entity.visitDate)
+        }.toString()
+        return SyncQueueEntity(
+            queueId = "sync_visit_${entity.visitId}",
+            operationType = SyncQueueOperationType.CREATE_VISIT,
+            entityType = SyncQueueEntityType.VISIT,
+            entityId = entity.visitId,
+            payloadJson = payloadJson,
+            status = SyncQueueStatus.PENDING,
+            retryCount = 0,
+            lastError = null,
+            lastAttemptAt = null,
+            createdAt = entity.createdAt ?: System.currentTimeMillis()
+        )
     }
 
     override suspend fun saveVisit(visit: Visit, assignmentStatus: String?): SaveVisitResult {
@@ -556,8 +649,18 @@ internal class SupervisionRepositoryImpl(
             return rejectExistingConflict(existing = existing, incoming = entity)
         }
 
+        if (visit.syncStatus !in VisitSyncStatus.UNSYNCED_STATUSES) {
+            return SaveVisitResult.Rejected(
+                reason = SaveVisitFailureReason.VALIDATION_FAILED,
+                message = "لا يمكن حفظ زيارة محلية بحالة مزامنة مكتملة أو غير صالحة قبل رفعها الفعلي.",
+                validationErrors = listOf(VisitValidationError.INVALID_STATUS)
+            )
+        }
+
+        val queueItem = buildVisitSyncQueueEntity(entity)
+
         return try {
-            supervisionDao.insertVisit(entity)
+            supervisionDao.insertVisitWithSyncQueue(entity, queueItem)
             SaveVisitResult.Success
         } catch (_: SQLiteConstraintException) {
             val latestExisting = supervisionDao.getVisitById(visit.visitId)
@@ -566,7 +669,7 @@ internal class SupervisionRepositoryImpl(
             } else {
                 SaveVisitResult.Rejected(
                     reason = SaveVisitFailureReason.DUPLICATE_VISIT_ID,
-                    message = "رفض الحفظ لمنع استبدال سجل زيارة موجود بنفس المعرّف."
+                    message = "رفض الحفظ لمنع استبدال سجل زيارة أو عنصر انتظار موجود بنفس المعرّف."
                 )
             }
         }
@@ -729,10 +832,12 @@ internal class SupervisionRepositoryImpl(
         val result = remote.fetchSchools(effectiveFilter)
         if (result.isFailure) {
             val err = result.exceptionOrNull() ?: Exception("Unknown error")
-            Log.e(
-                "SupervisionRepo",
-                "refreshSchools failed: effectiveFilter=${effectiveFilter ?: "ALL"}, errorType=${err.javaClass.simpleName}"
-            )
+            val logMsg = "refreshSchools failed: effectiveFilter=${effectiveFilter ?: "ALL"}, errorType=${err.javaClass.simpleName}"
+            if (err is SchoolRemoteNetworkException) {
+                Log.w("SupervisionRepo", logMsg)
+            } else {
+                Log.e("SupervisionRepo", logMsg)
+            }
             return Result.failure(err)
         }
         return try {
@@ -989,7 +1094,8 @@ internal class MonthlyPlanRepositoryImpl(
 
         val remoteResult = monthlyPlanRemoteDataSource.fetchMonthlyPlans(
             administrationIdFilter = cleanAdminId,
-            supervisorIdFilter = cleanSupervisorId
+            supervisorIdFilter = cleanSupervisorId,
+            preVerifiedCaller = caller
         )
         if (remoteResult.isFailure) {
             return Result.failure(
@@ -1065,7 +1171,10 @@ internal class MonthlyPlanRepositoryImpl(
         )
         val caller = callerResult.getOrElse { return Result.failure(it) }
 
-        val remoteResult = monthlyPlanRemoteDataSource.fetchMonthlyPlanById(trimmedPlanId)
+        val remoteResult = monthlyPlanRemoteDataSource.fetchMonthlyPlanById(
+            planId = trimmedPlanId,
+            preVerifiedCaller = caller
+        )
         if (remoteResult.isFailure) {
             return Result.failure(
                 remoteResult.exceptionOrNull()
@@ -1117,7 +1226,8 @@ internal class MonthlyPlanRepositoryImpl(
         val remoteResult = monthlyPlanRemoteDataSource.createMonthlyPlan(
             plan = plan,
             details = details,
-            historyId = historyId
+            historyId = historyId,
+            preVerifiedCaller = caller
         )
         if (remoteResult.isFailure) {
             return Result.failure(
@@ -1178,7 +1288,8 @@ internal class MonthlyPlanRepositoryImpl(
             plan = plan,
             expectedVersion = expectedVersion,
             details = details,
-            historyId = historyId
+            historyId = historyId,
+            preVerifiedCaller = caller
         )
         if (remoteResult.isFailure) {
             return Result.failure(
@@ -1264,7 +1375,8 @@ internal class MonthlyPlanRepositoryImpl(
             expectedVersion = expectedVersion,
             adminNotes = adminNotes,
             details = details,
-            historyId = historyId
+            historyId = historyId,
+            preVerifiedCaller = caller
         )
         if (remoteResult.isFailure) {
             return Result.failure(
@@ -1376,7 +1488,8 @@ internal class PlanAssignmentRepositoryImpl(
         val remoteResult = planAssignmentRemoteDataSource.fetchAssignments(
             planIdFilter = cleanPlanId,
             administrationIdFilter = cleanAdminId,
-            supervisorIdFilter = cleanSupervisorId
+            supervisorIdFilter = cleanSupervisorId,
+            preVerifiedCaller = caller
         )
         if (remoteResult.isFailure) {
             return Result.failure(
@@ -1511,7 +1624,10 @@ internal class PlanAssignmentRepositoryImpl(
         )
         val caller = callerResult.getOrElse { return Result.failure(it) }
 
-        val remoteResult = planAssignmentRemoteDataSource.fetchAssignments(planIdFilter = trimmedPlanId)
+        val remoteResult = planAssignmentRemoteDataSource.fetchAssignments(
+            planIdFilter = trimmedPlanId,
+            preVerifiedCaller = caller
+        )
         if (remoteResult.isFailure) {
             return Result.failure(
                 remoteResult.exceptionOrNull()
@@ -1578,7 +1694,8 @@ internal class PlanAssignmentRepositoryImpl(
         val remoteResult = planAssignmentRemoteDataSource.createAssignment(
             assignment = assignment,
             details = details,
-            historyId = historyId
+            historyId = historyId,
+            preVerifiedCaller = caller
         )
         if (remoteResult.isFailure) {
             return Result.failure(
@@ -1642,7 +1759,8 @@ internal class PlanAssignmentRepositoryImpl(
             assignment = assignment,
             expectedVersion = expectedVersion,
             details = details,
-            historyId = historyId
+            historyId = historyId,
+            preVerifiedCaller = caller
         )
         if (remoteResult.isFailure) {
             return Result.failure(
@@ -1734,7 +1852,8 @@ internal class PlanHistoryRepositoryImpl(
 
         val remoteResult = planHistoryRemoteDataSource.fetchPlanHistory(
             planIdFilter = cleanPlanId,
-            administrationIdFilter = cleanAdminId
+            administrationIdFilter = cleanAdminId,
+            preVerifiedCaller = caller
         )
         if (remoteResult.isFailure) {
             return Result.failure(
